@@ -37,7 +37,12 @@ pub struct Envelope {
 pub struct Content {
     pub to: Vec<(String, String)>,
     pub cc: Vec<(String, String)>,
+    /// Text shown to the assistant (the plain-text version when there is one).
     pub text: String,
+    /// What text rules match against: every plain-text part plus the visible
+    /// text of every HTML part. Senders often put different content (e.g. a
+    /// signature) only in the HTML version of a multipart/alternative mail.
+    pub searchable: String,
     pub attachment_names: Vec<String>,
     /// Attachments were not downloaded by Mail (`.partial.emlx`).
     pub partial: bool,
@@ -158,7 +163,7 @@ impl Store {
 
     /// Plain text of a message (for body rules), or `None` if unavailable.
     pub fn text(&mut self, copy_ids: &[i64]) -> Option<String> {
-        self.content(copy_ids).ok().map(|c| c.text)
+        self.content(copy_ids).ok().map(|c| c.searchable)
     }
 
     pub fn content(&mut self, copy_ids: &[i64]) -> Result<Content> {
@@ -317,9 +322,15 @@ pub(crate) fn parse_rfc822(raw: &[u8]) -> Option<Content> {
         .map_while(|i| msg.body_text(i))
         .collect::<Vec<_>>()
         .join("\n\n");
+    let html_text = (0..)
+        .map_while(|i| msg.body_html(i))
+        .map(|h| mail_parser::decoders::html::html_to_text(&h))
+        .collect::<Vec<_>>()
+        .join("\n\n");
     Some(Content {
         to: list(msg.to()),
         cc: list(msg.cc()),
+        searchable: format!("{text}\n\n{html_text}"),
         text,
         attachment_names: msg
             .attachments()
@@ -332,6 +343,22 @@ pub(crate) fn parse_rfc822(raw: &[u8]) -> Option<Content> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searchable_includes_html_only_text() {
+        // Plain-text and HTML versions differ: the keyword is only in the HTML signature.
+        let raw = concat!(
+            "From: g@acme.com\r\nTo: me@x.com\r\nSubject: Hi\r\n",
+            "Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n",
+            "--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBonjour\r\n",
+            "--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>Bonjour</p><p>L&#39;&eacute;quipe <b>Beanstock</b></p>\r\n",
+            "--b--\r\n",
+        );
+        let c = parse_rfc822(raw.as_bytes()).unwrap();
+        assert!(!c.text.contains("Beanstock"));
+        assert!(c.searchable.contains("Beanstock"));
+    }
 
     #[test]
     fn mailbox_urls() {
