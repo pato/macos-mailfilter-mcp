@@ -1,0 +1,11 @@
+[package]
+name = "mailfilter-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mailfilter-core.workspace = true
+anyhow.workspace = true
+eframe = "0.37"

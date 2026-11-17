@@ -1,0 +1,31 @@
+# mailfilter policy. Default location:
+#   ~/Library/Application Support/mailfilter/policy.toml
+# Edit with `mailfilter-ui`, or by hand. The MCP server reloads it on change.
+#
+# A message is visible to the assistant only if
+#   * it is not in an excluded mailbox and not older than `since`, and
+#   * at least one enabled [[allow]] rule matches, and
+#   * no enabled [[deny]] rule matches.
+# Inside a rule every non-empty field must match; inside a field any entry may.
+# A rule without any conditions matches nothing.
+
+[settings]
+excluded_mailboxes = ["Spam", "Junk", "Trash", "Deleted Messages", "Drafts"]
+since = "2025-01-01"          # YYYY-MM-DD, empty = no limit
+max_body_chars = 20000
+strip_quoted = true           # drop "> ..." lines and "On ... wrote:" history
+show_attachment_names = true  # names only; contents are never exposed
+
+[[allow]]
+name = "Acme project mail"
+from = ["acme.com"]           # domain: matches x@acme.com and x@mail.acme.com
+subject_contains = ["Project Phoenix"]
+
+[[allow]]
+name = "Invoices to billing"
+to = ["billing@example.com"]
+body_contains = ["invoice"]   # case-insensitive substring of the message text
+
+[[deny]]
+name = "Never HR"
+from = ["hr@acme.com", "*@payroll.example.com"]

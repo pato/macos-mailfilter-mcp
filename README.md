@@ -1,0 +1,191 @@
+# mailfilter
+
+An MCP server that lets Claude read Apple Mail, restricted to the messages
+that match a policy file you write. There is also a small GUI for editing the
+policy and checking what it lets through.
+
+It reads Mail's local store directly (`~/Library/Mail/V10`: the `Envelope
+Index` SQLite database and the `.emlx` files). It does not use AppleScript,
+does not need Mail to be running, and cannot send, move, delete or modify
+anything.
+
+## Building
+
+```sh
+cargo build --release
+```
+
+This produces `target/release/mailfilter-mcp` and `target/release/mailfilter-ui`.
+Tested with Rust 1.96 on macOS 26.
+
+Both programs need Full Disk Access to read `~/Library/Mail`. macOS grants
+that to the app that launches them, so give it to Claude Desktop (for the
+server) and to whatever terminal you run the UI from.
+
+## The policy file
+
+Default location: `~/Library/Application Support/mailfilter/policy.toml`.
+Override it with the `MAILFILTER_POLICY` environment variable, or with
+`--policy <path>` for the server and the first argument for the UI.
+
+```toml
+[settings]
+excluded_mailboxes = ["Spam", "Junk", "Trash", "Deleted Messages", "Drafts"]
+since = "2025-01-01"
+max_body_chars = 20000
+strip_quoted = true
+show_attachment_names = true
+
+[[allow]]
+name = "Acme project"
+from = ["acme.com"]
+subject_contains = ["Phoenix"]
+
+[[deny]]
+name = "HR"
+from = ["hr@acme.com"]
+```
+
+A message is visible if it matches at least one enabled `allow` rule and no
+enabled `deny` rule. Within a rule, all non-empty fields must match. Within a
+field, any one entry is enough.
+
+Rule fields:
+
+- `from`: sender address. `bob@acme.com` is an exact match, `*@acme.com` uses
+  `*` and `?` as wildcards, and a bare `acme.com` matches that domain and its
+  subdomains.
+- `to`: any To, Cc or Bcc address. Same syntax as `from`.
+- `subject_contains`: case-insensitive substring of the subject.
+- `body_contains`: case-insensitive substring of the message text.
+
+Settings:
+
+- `excluded_mailboxes`: never visible. Each entry is matched against the
+  mailbox name (`Spam`) or full path (`[Gmail]/Spam`). Gmail stores one copy
+  of a message per label; if any copy is in an excluded mailbox, the message
+  is hidden.
+- `since`: ignore mail received before this date (`YYYY-MM-DD`).
+- `max_body_chars`: bodies longer than this are truncated.
+- `strip_quoted`: remove `>` lines and everything after an "On ... wrote:"
+  style header. Quoted history often contains mail from people the policy
+  would otherwise exclude.
+- `show_attachment_names`: list attachment file names. Attachment contents
+  are never returned.
+
+When in doubt, the policy hides mail:
+
+- A missing or unparseable policy file hides everything.
+- A rule with no conditions matches nothing, rather than everything.
+- If a message's body can't be read (Mail hasn't downloaded it), `allow`
+  rules that need the body don't match it and `deny` rules that need the body
+  do.
+
+The server re-reads the policy file whenever it changes, so edits apply to the
+next tool call without a restart.
+
+## The editor
+
+```sh
+target/release/mailfilter-ui [policy.toml]
+```
+
+The left panel lists rules, the middle panel edits the selected one, and the
+bottom panel runs the current (unsaved) policy against your mailbox and lists
+the messages it would expose, along with which rule matched. Cmd-S saves.
+
+## Tools
+
+- `search_emails`: optional `text`, `from`, `to`, `subject`, `since`,
+  `until`, `unread_only`, `limit` and `cursor`. Returns summaries, newest
+  first. These parameters only narrow the results; they are applied on top of
+  the policy, not instead of it.
+- `get_email`: one message by id, with body text.
+- `get_thread`: the visible messages in the same conversation, oldest first.
+
+Asking for a message the policy hides returns the same "message not found"
+error as asking for one that doesn't exist.
+
+Text searches and `body_contains` rules have to open message files. A single
+search stops after about 1,500 of them and returns a `next_cursor` to continue
+from.
+
+## Connecting
+
+Claude Desktop, in `~/Library/Application Support/Claude/claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "mail": { "command": "/absolute/path/to/mailfilter-mcp" }
+  }
+}
+```
+
+Claude Code:
+
+```sh
+claude mcp add -s user mail -- /absolute/path/to/mailfilter-mcp
+```
+
+## Limits of the protection
+
+The filter lives in the server, so it only protects mail that Claude can't
+reach some other way.
+
+Claude Desktop has no shell, so the server is its only route to your mail.
+Claude Code can run commands, and if its terminal has Full Disk Access it can
+read `~/Library/Mail` directly or drive Mail through `osascript`. If you use
+this with Claude Code, block those routes in `~/.claude/settings.json`:
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "filesystem": {
+      "denyRead": ["~/Library/Mail", "~/Library/Application Support/mailfilter"]
+    }
+  },
+  "permissions": {
+    "deny": [
+      "Read(~/Library/Mail/**)",
+      "Read(~/Library/Application Support/mailfilter/**)",
+      "Edit(~/Library/Application Support/mailfilter/**)",
+      "Edit(~/.claude/**)",
+      "Edit(~/.claude.json)",
+      "Bash(osascript *)",
+      "Bash(osascript)"
+    ]
+  }
+}
+```
+
+The macOS sandbox enforces `denyRead`, and it applies to every process a
+command starts. The `osascript` rules only match command text, so they are
+easy to get around. The `Edit` rules stop Claude from loosening these settings
+or changing the server's arguments.
+
+Other things the filter can't help with:
+
+- Sender rules trust the `From` header, which can be forged. Rejecting forged
+  mail is your mail provider's job (SPF, DKIM, DMARC).
+- Mail that passes the filter is still untrusted input and may contain text
+  written to manipulate an AI. The server is read-only, which limits what that
+  text can make Claude do with your mail.
+- `strip_quoted` is a heuristic. Forwarded messages and unusual reply formats
+  can get past it.
+
+## Layout
+
+```
+crates/core   policy model, matcher, Mail store reader, policy-enforcing gateway
+crates/mcp    stdio MCP server (JSON-RPC, no SDK)
+crates/ui     egui policy editor
+```
+
+The store reader is private to `mailfilter-core`. The server can only reach
+mail through `Gateway`, which checks every message against the policy before
+returning it.
+
+`cargo test` covers the matching rules and runs the gateway against a
+synthetic Mail store.

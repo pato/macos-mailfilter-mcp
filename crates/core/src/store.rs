@@ -1,0 +1,355 @@
+//! Read-only access to Apple Mail's local store (`~/Library/Mail/V*`).
+//!
+//! This module is crate-private on purpose: everything outside the crate goes
+//! through [`crate::Gateway`] (policy-enforced) or [`crate::Preview`].
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, anyhow};
+use rusqlite::{Connection, OpenFlags};
+
+/// Header-level metadata of one message, from the Envelope Index.
+#[derive(Debug, Clone)]
+pub struct Envelope {
+    pub id: i64,
+    pub global_id: i64,
+    /// Row ids of every copy (the `.emlx` file may exist under any of them).
+    pub copy_ids: Vec<i64>,
+    pub conversation_id: i64,
+    /// Decoded mailbox paths of every copy, e.g. `INBOX`, `[Gmail]/All Mail`.
+    /// (Gmail stores one copy per label.)
+    pub mailboxes: Vec<String>,
+    pub from_address: String,
+    pub from_name: String,
+    /// To, Cc and Bcc addresses.
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub snippet: String,
+    pub date_received: i64,
+    pub read: bool,
+    pub flagged: bool,
+}
+
+/// Parsed content of one `.emlx` file.
+#[derive(Debug, Clone, Default)]
+pub struct Content {
+    pub to: Vec<(String, String)>,
+    pub cc: Vec<(String, String)>,
+    pub text: String,
+    pub attachment_names: Vec<String>,
+    /// Attachments were not downloaded by Mail (`.partial.emlx`).
+    pub partial: bool,
+}
+
+pub struct Store {
+    root: PathBuf,
+    db_path: PathBuf,
+    envelopes: Vec<Envelope>, // newest first
+    loaded_stamp: Option<SystemTime>,
+    last_check: Option<Instant>,
+    files: HashMap<i64, PathBuf>,
+    last_file_scan: Option<Instant>,
+}
+
+const RECHECK: Duration = Duration::from_secs(5);
+const RESCAN_FILES: Duration = Duration::from_secs(30);
+
+pub fn default_mail_root() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("MAILFILTER_MAIL_DIR") {
+        return Ok(PathBuf::from(p));
+    }
+    let base = dirs::home_dir()
+        .ok_or_else(|| anyhow!("no home directory"))?
+        .join("Library/Mail");
+    let mut versions: Vec<(u32, PathBuf)> = std::fs::read_dir(&base)
+        .with_context(|| {
+            format!(
+                "cannot read {} (does this process have Full Disk Access?)",
+                base.display()
+            )
+        })?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let n = e
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix('V')?
+                .parse()
+                .ok()?;
+            Some((n, e.path()))
+        })
+        .collect();
+    versions.sort();
+    versions
+        .pop()
+        .map(|(_, p)| p)
+        .ok_or_else(|| anyhow!("no Mail store found in {}", base.display()))
+}
+
+impl Store {
+    pub fn open(root: PathBuf) -> Result<Self> {
+        let db_path = root.join("MailData/Envelope Index");
+        if !db_path.exists() {
+            return Err(anyhow!(
+                "{} not found (Full Disk Access?)",
+                db_path.display()
+            ));
+        }
+        let mut s = Self {
+            root,
+            db_path,
+            envelopes: vec![],
+            loaded_stamp: None,
+            last_check: None,
+            files: HashMap::new(),
+            last_file_scan: None,
+        };
+        s.refresh()?;
+        Ok(s)
+    }
+
+    pub fn open_default() -> Result<Self> {
+        Self::open(default_mail_root()?)
+    }
+
+    fn stamp(&self) -> Option<SystemTime> {
+        let m = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let wal = self.db_path.with_file_name("Envelope Index-wal");
+        m(&self.db_path).max(m(&wal))
+    }
+
+    /// Reload envelopes if the database changed (checked at most every few seconds).
+    pub fn refresh(&mut self) -> Result<()> {
+        if self.last_check.is_some_and(|t| t.elapsed() < RECHECK) {
+            return Ok(());
+        }
+        self.last_check = Some(Instant::now());
+        let stamp = self.stamp();
+        if self.loaded_stamp.is_some() && stamp == self.loaded_stamp {
+            return Ok(());
+        }
+        self.envelopes = load_envelopes(&self.db_path)?;
+        self.loaded_stamp = stamp;
+        Ok(())
+    }
+
+    /// All envelopes, newest first, one per message (duplicates across Gmail
+    /// labels are collapsed).
+    pub fn envelopes(&self) -> &[Envelope] {
+        &self.envelopes
+    }
+
+    fn emlx_path(&mut self, id: i64) -> Option<PathBuf> {
+        if let Some(p) = self.files.get(&id).filter(|p| p.exists()) {
+            return Some(p.clone());
+        }
+        if self
+            .last_file_scan
+            .is_some_and(|t| t.elapsed() < RESCAN_FILES)
+        {
+            return None;
+        }
+        self.last_file_scan = Some(Instant::now());
+        self.files = scan_emlx(&self.root);
+        self.files.get(&id).cloned()
+    }
+
+    /// Plain text of a message (for body rules), or `None` if unavailable.
+    pub fn text(&mut self, copy_ids: &[i64]) -> Option<String> {
+        self.content(copy_ids).ok().map(|c| c.text)
+    }
+
+    pub fn content(&mut self, copy_ids: &[i64]) -> Result<Content> {
+        let path = copy_ids
+            .iter()
+            .find_map(|&id| self.emlx_path(id))
+            .ok_or_else(|| anyhow!("message file not downloaded"))?;
+        let raw = std::fs::read(&path)?;
+        let mut c = parse_emlx(&raw).ok_or_else(|| anyhow!("unparseable message"))?;
+        c.partial = path.to_string_lossy().ends_with(".partial.emlx");
+        Ok(c)
+    }
+}
+
+fn load_envelopes(db_path: &Path) -> Result<Vec<Envelope>> {
+    let uri = format!("file:{}?mode=ro", db_path.display());
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .context("opening Envelope Index")?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+
+    let mut recipients: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT r.message, a.address FROM recipients r JOIN addresses a ON a.ROWID = r.address",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (m, a) = row?;
+        recipients.entry(m).or_default().push(a);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT m.ROWID, m.global_message_id, m.conversation_id, mb.url,
+                COALESCE(a.address, ''), COALESCE(a.comment, ''),
+                COALESCE(m.subject_prefix, '') || COALESCE(s.subject, ''),
+                COALESCE(su.summary, ''), COALESCE(m.date_received, 0), m.read, m.flagged
+         FROM messages m
+         JOIN mailboxes mb ON mb.ROWID = m.mailbox
+         LEFT JOIN addresses a ON a.ROWID = m.sender
+         LEFT JOIN subjects s ON s.ROWID = m.subject
+         LEFT JOIN summaries su ON su.ROWID = m.summary
+         WHERE m.deleted = 0
+         ORDER BY m.date_received DESC, m.ROWID DESC",
+    )?;
+    let mut index: HashMap<i64, usize> = HashMap::new();
+    let mut out: Vec<Envelope> = Vec::new();
+    let rows = stmt.query_map([], |r| {
+        let id: i64 = r.get(0)?;
+        Ok(Envelope {
+            id,
+            global_id: r.get(1)?,
+            copy_ids: vec![id],
+            conversation_id: r.get(2)?,
+            mailboxes: vec![mailbox_name(&r.get::<_, String>(3)?)],
+            from_address: r.get(4)?,
+            from_name: r.get(5)?,
+            recipients: vec![],
+            subject: r.get(6)?,
+            snippet: r.get(7)?,
+            date_received: r.get(8)?,
+            read: r.get::<_, i64>(9)? != 0,
+            flagged: r.get::<_, i64>(10)? != 0,
+        })
+    })?;
+    for row in rows {
+        let mut e = row?;
+        let recips = recipients.remove(&e.id).unwrap_or_default();
+        // One message can have several copies (Gmail labels): merge them so
+        // the policy sees every mailbox the message lives in.
+        if let Some(&i) = index.get(&e.global_id) {
+            let first = &mut out[i];
+            first.mailboxes.append(&mut e.mailboxes);
+            first.copy_ids.push(e.id);
+            for r in recips {
+                if !first.recipients.contains(&r) {
+                    first.recipients.push(r);
+                }
+            }
+            continue;
+        }
+        e.recipients = recips;
+        index.insert(e.global_id, out.len());
+        out.push(e);
+    }
+    Ok(out)
+}
+
+/// `imap://<account-uuid>/%5BGmail%5D/All%20Mail` -> `[Gmail]/All Mail`.
+fn mailbox_name(url: &str) -> String {
+    let path = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let path = path.split_once('/').map(|(_, p)| p).unwrap_or("");
+    percent_decode(path)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn scan_emlx(root: &Path) -> HashMap<i64, PathBuf> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?;
+            let stem = name.strip_suffix(".emlx")?;
+            let stem = stem.strip_suffix(".partial").unwrap_or(stem);
+            Some((stem.parse::<i64>().ok()?, e.into_path()))
+        })
+        .collect()
+}
+
+/// `.emlx` = "<byte count>\n" + RFC 822 message + XML plist.
+fn parse_emlx(raw: &[u8]) -> Option<Content> {
+    let nl = raw.iter().position(|&c| c == b'\n')?;
+    let len: usize = std::str::from_utf8(&raw[..nl]).ok()?.trim().parse().ok()?;
+    let body = raw.get(nl + 1..(nl + 1 + len).min(raw.len()))?;
+    parse_rfc822(body)
+}
+
+pub(crate) fn parse_rfc822(raw: &[u8]) -> Option<Content> {
+    use mail_parser::MimeHeaders;
+    let msg = mail_parser::MessageParser::default().parse(raw)?;
+    let list = |l: Option<&mail_parser::Address>| -> Vec<(String, String)> {
+        l.map(|l| {
+            l.iter()
+                .map(|m| {
+                    (
+                        m.name().unwrap_or("").to_string(),
+                        m.address().unwrap_or("").to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    let text = (0..)
+        .map_while(|i| msg.body_text(i))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(Content {
+        to: list(msg.to()),
+        cc: list(msg.cc()),
+        text,
+        attachment_names: msg
+            .attachments()
+            .filter_map(|a| a.attachment_name().map(String::from))
+            .collect(),
+        partial: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mailbox_urls() {
+        assert_eq!(
+            mailbox_name("imap://ABC/%5BGmail%5D/All%20Mail"),
+            "[Gmail]/All Mail"
+        );
+        assert_eq!(mailbox_name("imap://ABC/INBOX"), "INBOX");
+        assert_eq!(mailbox_name("local://ABC/100%"), "100%");
+    }
+
+    #[test]
+    fn emlx_roundtrip() {
+        let msg = "From: Ann <ann@acme.com>\r\nTo: me@x.com\r\nSubject: Hi\r\n\r\nHello there\r\n";
+        let raw = format!("{}\n{}<?xml version=\"1.0\"?><plist/>", msg.len(), msg);
+        let c = parse_emlx(raw.as_bytes()).unwrap();
+        assert_eq!(c.to[0].1, "me@x.com");
+        assert!(c.text.contains("Hello there"));
+        assert!(!c.text.contains("plist"));
+    }
+}
