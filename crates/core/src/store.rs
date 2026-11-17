@@ -43,9 +43,35 @@ pub struct Content {
     /// text of every HTML part. Senders often put different content (e.g. a
     /// signature) only in the HTML version of a multipart/alternative mail.
     pub searchable: String,
-    pub attachment_names: Vec<String>,
-    /// Attachments were not downloaded by Mail (`.partial.emlx`).
-    pub partial: bool,
+    pub attachments: Vec<Attachment>,
+    /// The `.emlx` file this was read from.
+    pub(crate) path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub name: String,
+    /// Lowercase MIME type, e.g. `application/pdf`.
+    pub mime: String,
+    pub size: Option<u64>,
+    pub(crate) source: AttachmentSource,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum AttachmentSource {
+    /// The n-th attachment part inside the `.emlx`.
+    Inline(u32),
+    /// Stored by Mail next to the messages:
+    /// `Data/…/Attachments/<message id>/<MIME part>/<file name>`.
+    File(PathBuf),
+    /// Listed in the message but not downloaded by Mail.
+    Missing,
+}
+
+impl Attachment {
+    pub fn available(&self) -> bool {
+        !matches!(self.source, AttachmentSource::Missing)
+    }
 }
 
 pub struct Store {
@@ -173,8 +199,126 @@ impl Store {
             .ok_or_else(|| anyhow!("message file not downloaded"))?;
         let raw = std::fs::read(&path)?;
         let mut c = parse_emlx(&raw).ok_or_else(|| anyhow!("unparseable message"))?;
-        c.partial = path.to_string_lossy().ends_with(".partial.emlx");
+        attach_stored_files(&mut c.attachments, &path);
+        c.path = path;
         Ok(c)
+    }
+
+    /// Bytes of attachment `index` of a message.
+    pub fn attachment_bytes(
+        &mut self,
+        copy_ids: &[i64],
+        index: usize,
+    ) -> Result<(Attachment, Vec<u8>)> {
+        let c = self.content(copy_ids)?;
+        let a = c
+            .attachments
+            .get(index)
+            .cloned()
+            .ok_or_else(|| anyhow!("no attachment with index {index}"))?;
+        let bytes = match &a.source {
+            AttachmentSource::File(p) => std::fs::read(p)?,
+            AttachmentSource::Inline(n) => {
+                let raw = std::fs::read(&c.path)?;
+                let body = emlx_message(&raw).ok_or_else(|| anyhow!("unparseable message"))?;
+                let msg = mail_parser::MessageParser::default()
+                    .parse(body)
+                    .ok_or_else(|| anyhow!("unparseable message"))?;
+                msg.attachment(*n)
+                    .ok_or_else(|| anyhow!("attachment part missing"))?
+                    .contents()
+                    .to_vec()
+            }
+            AttachmentSource::Missing => {
+                return Err(anyhow!(
+                    "this attachment has not been downloaded by Apple Mail"
+                ));
+            }
+        };
+        Ok((a, bytes))
+    }
+}
+
+/// Link attachment placeholders of a `.partial.emlx` to the files Mail keeps
+/// in `…/Attachments/<id>/<part>/<name>` (sibling of the `Messages` dir).
+fn attach_stored_files(attachments: &mut Vec<Attachment>, emlx: &Path) {
+    let Some(id) = emlx
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.split('.').next())
+    else {
+        return;
+    };
+    let Some(data_dir) = emlx.parent().and_then(Path::parent) else {
+        return;
+    };
+    let dir = data_dir.join("Attachments").join(id);
+    let Ok(parts) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    // (part number, file) sorted by MIME part number, e.g. 2 < 1.10 < 3.
+    let mut files: Vec<(Vec<u32>, PathBuf)> = parts
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .flat_map(|part| {
+            let key: Vec<u32> = part
+                .file_name()
+                .to_string_lossy()
+                .split('.')
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            std::fs::read_dir(part.path())
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .map(move |p| (key.clone(), p))
+        })
+        .collect();
+    files.sort();
+    let mut files: Vec<Option<PathBuf>> = files.into_iter().map(|(_, p)| Some(p)).collect();
+    let file_name = |p: &PathBuf| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    // First pass: match placeholders by file name; second: by order.
+    for exact in [true, false] {
+        for a in attachments.iter_mut().filter(|a| !a.available()) {
+            let slot = files
+                .iter_mut()
+                .find(|f| f.as_ref().is_some_and(|p| !exact || file_name(p) == a.name));
+            if let Some(slot) = slot {
+                let p = slot.take().unwrap();
+                a.size = std::fs::metadata(&p).ok().map(|m| m.len());
+                a.source = AttachmentSource::File(p);
+            }
+        }
+    }
+    for p in files.into_iter().flatten() {
+        attachments.push(Attachment {
+            name: file_name(&p),
+            mime: mime_from_name(&file_name(&p)).to_string(),
+            size: std::fs::metadata(&p).ok().map(|m| m.len()),
+            source: AttachmentSource::File(p),
+        });
+    }
+}
+
+pub(crate) fn mime_from_name(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        _ => "application/octet-stream",
     }
 }
 
@@ -295,11 +439,14 @@ fn scan_emlx(root: &Path) -> HashMap<i64, PathBuf> {
 }
 
 /// `.emlx` = "<byte count>\n" + RFC 822 message + XML plist.
-fn parse_emlx(raw: &[u8]) -> Option<Content> {
+fn emlx_message(raw: &[u8]) -> Option<&[u8]> {
     let nl = raw.iter().position(|&c| c == b'\n')?;
     let len: usize = std::str::from_utf8(&raw[..nl]).ok()?.trim().parse().ok()?;
-    let body = raw.get(nl + 1..(nl + 1 + len).min(raw.len()))?;
-    parse_rfc822(body)
+    raw.get(nl + 1..(nl + 1 + len).min(raw.len()))
+}
+
+fn parse_emlx(raw: &[u8]) -> Option<Content> {
+    parse_rfc822(emlx_message(raw)?)
 }
 
 pub(crate) fn parse_rfc822(raw: &[u8]) -> Option<Content> {
@@ -332,11 +479,34 @@ pub(crate) fn parse_rfc822(raw: &[u8]) -> Option<Content> {
         cc: list(msg.cc()),
         searchable: format!("{text}\n\n{html_text}"),
         text,
-        attachment_names: msg
+        attachments: msg
             .attachments()
-            .filter_map(|a| a.attachment_name().map(String::from))
+            .enumerate()
+            .map(|(i, a)| {
+                let name = a.attachment_name().unwrap_or("attachment").to_string();
+                let mime = a
+                    .content_type()
+                    .map(|c| match c.subtype() {
+                        Some(sub) => format!("{}/{}", c.ctype(), sub),
+                        None => c.ctype().to_string(),
+                    })
+                    .unwrap_or_else(|| mime_from_name(&name).to_string())
+                    .to_ascii_lowercase();
+                let len = a.contents().len();
+                Attachment {
+                    // Placeholders in .partial.emlx files have an empty body.
+                    source: if len > 0 {
+                        AttachmentSource::Inline(i as u32)
+                    } else {
+                        AttachmentSource::Missing
+                    },
+                    size: (len > 0).then_some(len as u64),
+                    name,
+                    mime,
+                }
+            })
             .collect(),
-        partial: false,
+        path: PathBuf::new(),
     })
 }
 

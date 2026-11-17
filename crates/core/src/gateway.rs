@@ -76,9 +76,28 @@ pub struct MessageView {
     pub body: String,
     pub body_truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub attachments_not_downloaded: bool,
+    pub attachments: Vec<AttachmentInfo>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AttachmentInfo {
+    /// Pass to `get_attachment`.
+    pub index: usize,
+    pub name: String,
+    pub mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// False when Apple Mail has not downloaded it.
+    pub available: bool,
+}
+
+/// Contents of one attachment, released by [`Gateway::get_attachment`].
+#[derive(Debug)]
+pub struct AttachmentData {
+    pub index: usize,
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
 }
 
 pub struct Gateway {
@@ -299,11 +318,54 @@ impl Gateway {
             body,
             body_truncated: truncated,
             attachments: if show_att {
-                content.attachment_names
+                content
+                    .attachments
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, a)| AttachmentInfo {
+                        index,
+                        available: a.available(),
+                        name: a.name,
+                        mime_type: a.mime,
+                        size_bytes: a.size,
+                    })
+                    .collect()
             } else {
                 vec![]
             },
-            attachments_not_downloaded: content.partial,
+        })
+    }
+
+    /// Contents of attachment `index` of a visible message, if the policy
+    /// allows opening attachments of that type and size.
+    pub fn get_attachment(&mut self, id: i64, index: usize) -> Result<AttachmentData> {
+        let env = self.visible_envelope(id)?;
+        let settings = self.policy.settings.clone();
+        if !settings.attachment_content {
+            return Err(anyhow!(
+                "Opening attachments is turned off in the user's mail filter policy."
+            ));
+        }
+        let max = u64::from(settings.max_attachment_mb) * 1024 * 1024;
+        let (a, bytes) = self.store.attachment_bytes(&env.copy_ids, index)?;
+        if !settings.attachment_type_allowed(&a.mime) {
+            return Err(anyhow!(
+                "The mail filter policy does not allow opening {} attachments.",
+                a.mime
+            ));
+        }
+        if bytes.len() as u64 > max {
+            return Err(anyhow!(
+                "Attachment is {:.1} MB; the policy limit is {} MB.",
+                bytes.len() as f64 / 1048576.0,
+                settings.max_attachment_mb
+            ));
+        }
+        Ok(AttachmentData {
+            index,
+            name: a.name,
+            mime_type: a.mime,
+            bytes,
         })
     }
 
@@ -725,5 +787,121 @@ mod store_tests {
             })
             .unwrap();
         assert_eq!(ids(&r), vec![1]);
+    }
+
+    /// Message 1 (visible) and 2 (hidden) get attachments: an inline PDF, a
+    /// placeholder PNG whose file Mail stored separately, and an inline zip.
+    fn add_attachments(dir: &Path, id: i64, from: &str) {
+        let data = dir.join("ACC/INBOX.mbox/X/Data");
+        let raw = format!(
+            concat!(
+                "From: {from}\r\nTo: me@me.com\r\nSubject: Files\r\n",
+                "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+                "--b\r\nContent-Type: text/plain\r\n\r\npay now. project-x\r\n",
+                "--b\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n",
+                "Content-Disposition: attachment; filename=\"a.pdf\"\r\n",
+                "Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQgdGVzdA==\r\n",
+                "--b\r\nContent-Type: image/png; name=\"b.png\"\r\n",
+                "Content-Disposition: attachment; filename=\"b.png\"\r\n",
+                "Content-Transfer-Encoding: base64\r\nX-Apple-Content-Length: 7\r\n\r\n\r\n",
+                "--b\r\nContent-Type: application/zip; name=\"c.zip\"\r\n",
+                "Content-Disposition: attachment; filename=\"c.zip\"\r\n",
+                "Content-Transfer-Encoding: base64\r\n\r\nUEsDBA==\r\n",
+                "--b--\r\n"
+            ),
+            from = from
+        );
+        std::fs::write(
+            data.join(format!("Messages/{id}.partial.emlx")),
+            format!("{}\n{}<plist/>", raw.len(), raw),
+        )
+        .unwrap();
+        std::fs::remove_file(data.join(format!("Messages/{id}.emlx"))).unwrap();
+        let att = data.join(format!("Attachments/{id}/3"));
+        std::fs::create_dir_all(&att).unwrap();
+        std::fs::write(att.join("b.png"), b"PNGDATA").unwrap();
+    }
+
+    fn attachment_gateway(settings: &str) -> (tempfile::TempDir, Gateway) {
+        let (d, g) = gateway(&format!("{POLICY}\n[settings]\n{settings}\n"));
+        add_attachments(d.path(), 1, "alice@acme.com");
+        add_attachments(d.path(), 2, "hr@acme.com");
+        (d, g)
+    }
+
+    #[test]
+    fn attachments_listed_with_stored_files() {
+        let (_d, mut g) = attachment_gateway("");
+        let v = g.get_message(1).unwrap();
+        let list: Vec<_> = v
+            .attachments
+            .iter()
+            .map(|a| {
+                (
+                    a.index,
+                    a.name.as_str(),
+                    a.mime_type.as_str(),
+                    a.size_bytes,
+                    a.available,
+                )
+            })
+            .collect();
+        assert_eq!(
+            list,
+            vec![
+                (0, "a.pdf", "application/pdf", Some(13), true),
+                (1, "b.png", "image/png", Some(7), true),
+                (2, "c.zip", "application/zip", Some(4), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn attachment_content_off_by_default() {
+        let (_d, mut g) = attachment_gateway("");
+        let e = g.get_attachment(1, 0).unwrap_err().to_string();
+        assert!(e.contains("turned off"), "{e}");
+    }
+
+    #[test]
+    fn attachment_content_enforced() {
+        let (_d, mut g) = attachment_gateway("attachment_content = true");
+        let pdf = g.get_attachment(1, 0).unwrap();
+        assert_eq!(
+            (pdf.name.as_str(), pdf.bytes.as_slice()),
+            ("a.pdf", &b"%PDF-1.4 test"[..])
+        );
+        let png = g.get_attachment(1, 1).unwrap();
+        assert_eq!(png.bytes, b"PNGDATA");
+        // Type not in attachment_types.
+        assert!(
+            g.get_attachment(1, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("application/zip")
+        );
+        assert!(g.get_attachment(1, 9).is_err());
+        // Hidden message: indistinguishable from a missing one.
+        for i in 0..3 {
+            assert_eq!(
+                g.get_attachment(2, i).unwrap_err().to_string(),
+                "message not found"
+            );
+        }
+        assert_eq!(
+            g.get_attachment(999, 0).unwrap_err().to_string(),
+            "message not found"
+        );
+    }
+
+    #[test]
+    fn attachment_size_limit() {
+        let (_d, mut g) = attachment_gateway("attachment_content = true\nmax_attachment_mb = 0");
+        assert!(
+            g.get_attachment(1, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("limit")
+        );
     }
 }

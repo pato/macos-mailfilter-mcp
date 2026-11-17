@@ -35,6 +35,9 @@ since = "2025-01-01"
 max_body_chars = 20000
 strip_quoted = true
 show_attachment_names = true
+attachment_content = false
+attachment_types = ["image/*", "application/pdf"]
+max_attachment_mb = 25
 
 [[allow]]
 name = "Acme project"
@@ -70,8 +73,13 @@ Settings:
 - `strip_quoted`: remove `>` lines and everything after an "On ... wrote:"
   style header. Quoted history often contains mail from people the policy
   would otherwise exclude.
-- `show_attachment_names`: list attachment file names. Attachment contents
-  are never returned.
+- `show_attachment_names`: list each attachment's index, name, type and size
+  in `get_email`.
+- `attachment_content`: let Claude open attachments of visible messages with
+  `get_attachment`. Off by default.
+- `attachment_types`: MIME types that may be opened (`image/*`,
+  `application/pdf`, `text/plain`, or `*` for any).
+- `max_attachment_mb`: largest attachment that may be opened.
 
 When in doubt, the policy hides mail:
 
@@ -100,8 +108,21 @@ the messages it would expose, along with which rule matched. Cmd-S saves.
   `until`, `unread_only`, `limit` and `cursor`. Returns summaries, newest
   first. These parameters only narrow the results; they are applied on top of
   the policy, not instead of it.
-- `get_email`: one message by id, with body text.
+- `get_email`: one message by id, with body text and its attachments listed
+  by index.
 - `get_thread`: the visible messages in the same conversation, oldest first.
+- `get_attachment`: one attachment by message id and index, if
+  `attachment_content` allows its type and size. PNG, JPEG, GIF and WebP
+  images up to 5 MB are returned inline, so Claude sees them directly. Other
+  files (PDFs, larger images) are returned as an embedded file. Claude Code
+  saves that file in its session folder and Claude opens it with its file
+  reader, which handles PDFs. Long PDFs are read in page ranges, which needs
+  `pdftoppm` (`brew install poppler`). How Claude Desktop handles embedded
+  files is not documented; images work there too.
+
+Attachments are read where Apple Mail keeps them: inside the message file, or
+for `.partial.emlx` messages in `Data/…/Attachments/<id>/<part>/`.
+Attachments Mail has never downloaded show as `available: false`.
 
 Asking for a message the policy hides returns the same "message not found"
 error as asking for one that doesn't exist.

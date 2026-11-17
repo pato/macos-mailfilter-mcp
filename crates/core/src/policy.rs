@@ -37,8 +37,14 @@ pub struct Settings {
     /// Remove quoted replies ("> ..." lines and "On ... wrote:" tails), which
     /// often contain mail from people outside the filter.
     pub strip_quoted: bool,
-    /// Expose attachment file names (never their contents).
+    /// List attachments (name, type, size) of visible messages.
     pub show_attachment_names: bool,
+    /// Let the assistant open attachment contents of visible messages.
+    pub attachment_content: bool,
+    /// MIME types whose contents may be opened, e.g. `image/*`, `application/pdf`.
+    pub attachment_types: Vec<String>,
+    /// Largest attachment that may be opened, in megabytes.
+    pub max_attachment_mb: u32,
 }
 
 impl Default for Settings {
@@ -51,7 +57,24 @@ impl Default for Settings {
             max_body_chars: 20_000,
             strip_quoted: true,
             show_attachment_names: true,
+            attachment_content: false,
+            attachment_types: ["image/*", "application/pdf"].map(String::from).to_vec(),
+            max_attachment_mb: 25,
         }
+    }
+}
+
+impl Settings {
+    /// Whether attachment contents of this MIME type may be opened.
+    pub fn attachment_type_allowed(&self, mime: &str) -> bool {
+        let mime = mime.to_ascii_lowercase();
+        active(&self.attachment_types).any(|t| {
+            let t = t.to_ascii_lowercase();
+            match t.strip_suffix("/*") {
+                Some(prefix) => mime.split('/').next() == Some(prefix),
+                None => t == "*" || t == mime,
+            }
+        })
     }
 }
 
@@ -161,6 +184,9 @@ impl Policy {
             .map(String::from)
             .collect();
         self.settings.since = self.settings.since.trim().to_string();
+        self.settings.attachment_types = active(&self.settings.attachment_types)
+            .map(String::from)
+            .collect();
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -212,11 +238,28 @@ mod tests {
     }
 
     #[test]
+    fn attachment_types() {
+        let s = Settings::default();
+        assert!(s.attachment_type_allowed("image/jpeg"));
+        assert!(s.attachment_type_allowed("APPLICATION/PDF"));
+        assert!(!s.attachment_type_allowed("application/zip"));
+        assert!(!s.attachment_type_allowed("imagex/png"));
+        let none = Settings {
+            attachment_types: vec!["".into()],
+            ..Settings::default()
+        };
+        assert!(!none.attachment_type_allowed("image/png"));
+    }
+
+    #[test]
     fn save_normalizes_and_roundtrips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub/policy.toml");
         let mut p = Policy::default();
-        p.allow.push(Rule { from: vec![" a.com ".into(), "".into()], ..Default::default() });
+        p.allow.push(Rule {
+            from: vec![" a.com ".into(), "".into()],
+            ..Default::default()
+        });
         p.save(&path).unwrap();
         let loaded = Policy::load(&path).unwrap();
         assert_eq!(loaded.allow[0].from, vec!["a.com".to_string()]);

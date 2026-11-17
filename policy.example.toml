@@ -14,7 +14,10 @@ excluded_mailboxes = ["Spam", "Junk", "Trash", "Deleted Messages", "Drafts"]
 since = "2025-01-01"          # YYYY-MM-DD, empty = no limit
 max_body_chars = 20000
 strip_quoted = true           # drop "> ..." lines and "On ... wrote:" history
-show_attachment_names = true  # names only; contents are never exposed
+show_attachment_names = true  # list attachments (index, name, type, size)
+attachment_content = false    # let Claude open attachments of visible mail
+attachment_types = ["image/*", "application/pdf"]
+max_attachment_mb = 25
 
 [[allow]]
 name = "Acme project mail"
