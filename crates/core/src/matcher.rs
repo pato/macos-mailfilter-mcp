@@ -21,35 +21,43 @@ impl Verdict {
     }
 }
 
-/// Lazily loaded, lowercased message text. `None` = unavailable, in which case
-/// body conditions fail (fail-closed for allow rules).
+/// Lazy access to a message's text, as "does it contain any of these
+/// (lowercased) phrases?". `None` = text unavailable, in which case body
+/// conditions fail closed (allow rules don't match, deny rules do).
+/// `probe(needles)` -> contains any? (`None` = text unavailable).
+type Probe<'a> = Box<dyn FnMut(&[String]) -> Option<bool> + 'a>;
+
 pub struct LazyBody<'a> {
-    loader: Option<Box<dyn FnOnce() -> Option<String> + 'a>>,
-    value: Option<Option<String>>,
+    probe: Probe<'a>,
+    used: bool,
 }
 
 impl<'a> LazyBody<'a> {
-    pub fn new(f: impl FnOnce() -> Option<String> + 'a) -> Self {
+    /// `probe(needles)`: whether the lowercased message text contains any of
+    /// `needles` (already lowercased), or `None` if the text is unavailable.
+    pub fn new(probe: impl FnMut(&[String]) -> Option<bool> + 'a) -> Self {
         Self {
-            loader: Some(Box::new(f)),
-            value: None,
+            probe: Box::new(probe),
+            used: false,
         }
     }
+
     pub fn known(text: Option<String>) -> Self {
-        Self {
-            loader: None,
-            value: Some(text.map(|t| t.to_lowercase())),
-        }
+        let text = text.map(|t| t.to_lowercase());
+        Self::new(move |needles| {
+            text.as_ref()
+                .map(|t| needles.iter().any(|n| t.contains(n.as_str())))
+        })
     }
-    pub(crate) fn get(&mut self) -> Option<&str> {
-        if self.value.is_none() {
-            let text = self.loader.take().and_then(|f| f());
-            self.value = Some(text.map(|t| t.to_lowercase()));
-        }
-        self.value.as_ref().unwrap().as_deref()
+
+    pub(crate) fn contains_any(&mut self, needles: &[String]) -> Option<bool> {
+        self.used = true;
+        (self.probe)(needles)
     }
+
+    /// Whether the text was consulted (verdicts that depend on it are cached).
     pub fn was_loaded(&self) -> bool {
-        self.value.is_some() && self.loader.is_none()
+        self.used
     }
 }
 
@@ -134,10 +142,9 @@ fn rule_matches(
     if !ok || !rule.needs_body() {
         return ok;
     }
-    match body.get() {
-        Some(text) => active(&rule.body_contains).any(|s| text.contains(&s.to_lowercase())),
-        None => body_unavailable_matches,
-    }
+    let needles: Vec<String> = active(&rule.body_contains).map(str::to_lowercase).collect();
+    body.contains_any(&needles)
+        .unwrap_or(body_unavailable_matches)
 }
 
 pub fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -316,7 +323,7 @@ mod tests {
     fn body_not_loaded_when_header_rule_decides() {
         let p = policy(vec![rule(|r| r.from = vec!["acme.com".into()])], vec![]);
         let e = env("a@acme.com", &[], "", "INBOX");
-        let mut body = LazyBody::new(|| panic!("body should not be read"));
+        let mut body = LazyBody::new(|_| panic!("body should not be read"));
         assert!(Matcher::new(&p).evaluate(&e, &mut body).is_visible());
     }
 

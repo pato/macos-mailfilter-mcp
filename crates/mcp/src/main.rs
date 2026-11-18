@@ -284,6 +284,7 @@ fn parse_args() -> Result<PathBuf> {
 fn main() -> Result<()> {
     let policy_path = parse_args()?;
     eprintln!("mailfilter-mcp: policy {}", policy_path.display());
+    mailfilter_core::spawn_index_warmer(std::time::Duration::from_secs(600));
     let mut server = Server {
         policy_path,
         gateway: None,

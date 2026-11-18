@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OpenFlags};
 
+use crate::index::{self, TextIndex, default_index_path};
+
 /// Header-level metadata of one message, from the Envelope Index.
 #[derive(Debug, Clone)]
 pub struct Envelope {
@@ -82,7 +84,14 @@ pub struct Store {
     last_check: Option<Instant>,
     files: HashMap<i64, PathBuf>,
     last_file_scan: Option<Instant>,
+    index: Option<TextIndex>,
+    file_reads: usize,
+    /// phrase -> message id -> (stamp, contains?) ; `None` = text unavailable.
+    probe_memo: HashMap<String, HashMap<i64, (i64, Option<bool>)>>,
 }
+
+/// Each memoized phrase costs ~25 bytes per indexed message.
+const MAX_MEMO_PHRASES: usize = 32;
 
 const RECHECK: Duration = Duration::from_secs(5);
 const RESCAN_FILES: Duration = Duration::from_secs(30);
@@ -136,13 +145,41 @@ impl Store {
             last_check: None,
             files: HashMap::new(),
             last_file_scan: None,
+            index: None,
+            file_reads: 0,
+            probe_memo: HashMap::new(),
         };
         s.refresh()?;
         Ok(s)
     }
 
+    /// The default Mail store, with the default text index attached (a
+    /// failure to open the index only disables caching).
     pub fn open_default() -> Result<Self> {
-        Self::open(default_mail_root()?)
+        let mut s = Self::open(default_mail_root()?)?;
+        match TextIndex::open(&default_index_path()) {
+            Ok(i) => s.index = Some(i),
+            Err(e) => eprintln!("mailfilter: text index disabled: {e:#}"),
+        }
+        Ok(s)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_index(mut self, path: &Path) -> Self {
+        self.index = Some(TextIndex::open(path).unwrap());
+        self
+    }
+
+    /// Message files parsed so far (index hits don't count).
+    pub fn file_reads(&self) -> usize {
+        self.file_reads
+    }
+
+    /// Commit pending index writes.
+    pub fn flush_index(&mut self) {
+        if let Some(i) = &mut self.index {
+            i.flush();
+        }
     }
 
     fn stamp(&self) -> Option<SystemTime> {
@@ -172,6 +209,18 @@ impl Store {
         &self.envelopes
     }
 
+    /// The message file for `id` and its metadata (a single `stat`).
+    fn emlx_file(&mut self, id: i64) -> Option<(PathBuf, std::fs::Metadata)> {
+        if let Some(p) = self.files.get(&id)
+            && let Ok(m) = std::fs::metadata(p)
+        {
+            return Some((p.clone(), m));
+        }
+        let path = self.emlx_path(id)?;
+        let meta = std::fs::metadata(&path).ok()?;
+        Some((path, meta))
+    }
+
     fn emlx_path(&mut self, id: i64) -> Option<PathBuf> {
         if let Some(p) = self.files.get(&id).filter(|p| p.exists()) {
             return Some(p.clone());
@@ -187,9 +236,125 @@ impl Store {
         self.files.get(&id).cloned()
     }
 
-    /// Plain text of a message (for body rules), or `None` if unavailable.
-    pub fn text(&mut self, copy_ids: &[i64]) -> Option<String> {
-        self.content(copy_ids).ok().map(|c| c.searchable)
+    /// Whether the message text (lowercased, plain + HTML) contains any of
+    /// `needles` (lowercased); `None` if the text is unavailable.
+    ///
+    /// Answers come from, in order: a per-phrase memo, the text index, and
+    /// finally the message file (which is then indexed). All three are keyed
+    /// by the file's current stamp, so they agree with parsing the file.
+    pub fn text_contains(&mut self, copy_ids: &[i64], needles: &[String]) -> Option<bool> {
+        let (id, path, meta) = copy_ids
+            .iter()
+            .find_map(|&id| self.emlx_file(id).map(|(p, m)| (id, p, m)))?;
+        let stamp = index::stamp(&path, &meta);
+        let mut unknown = Vec::new();
+        for n in needles {
+            let memo = self.probe_memo.get(n).and_then(|m| m.get(&id));
+            match memo.filter(|(s, _)| *s == stamp).map(|(_, v)| *v) {
+                Some(None) => return None,
+                Some(Some(true)) => return Some(true),
+                Some(Some(false)) => {}
+                None => unknown.push(n),
+            }
+        }
+        if unknown.is_empty() {
+            return Some(false);
+        }
+        if self.probe_memo.len() + unknown.len() > MAX_MEMO_PHRASES {
+            self.probe_memo.clear();
+        }
+        // A phrase seen for the first time: answer it for every indexed
+        // message in one scan instead of one query per message.
+        for n in &unknown {
+            if !self.probe_memo.contains_key(*n)
+                && let Some(i) = &mut self.index
+            {
+                let all = i.scan_contains(n);
+                let memo = self.probe_memo.entry((*n).clone()).or_default();
+                memo.extend(all.into_iter().map(|(id, stamp, hit)| (id, (stamp, hit))));
+            }
+        }
+        // Re-check against the fresh memo; anything still unknown is a miss.
+        let mut still_unknown = Vec::new();
+        for n in unknown {
+            match self
+                .probe_memo
+                .get(n)
+                .and_then(|m| m.get(&id))
+                .filter(|(s, _)| *s == stamp)
+            {
+                Some((_, None)) => return None,
+                Some((_, Some(true))) => return Some(true),
+                Some((_, Some(false))) => {}
+                None => still_unknown.push(n),
+            }
+        }
+        let unknown = still_unknown;
+        if unknown.is_empty() {
+            return Some(false);
+        }
+        let mut text: Option<Option<String>> = None; // parsed lazily on an index miss
+        let mut answer = Some(false);
+        for n in unknown {
+            let hit = match self.index.as_ref().and_then(|i| i.probe(id, stamp, n)) {
+                Some(v) => v,
+                None => {
+                    let t = text.get_or_insert_with(|| self.parse_and_index(id, stamp, &path));
+                    t.as_ref().map(|t| t.contains(n.as_str()))
+                }
+            };
+            self.probe_memo
+                .entry(n.clone())
+                .or_default()
+                .insert(id, (stamp, hit));
+            match hit {
+                None => return None,
+                Some(true) => answer = Some(true),
+                Some(false) => {}
+            }
+        }
+        answer
+    }
+
+    /// Index every message whose text isn't indexed yet (or changed).
+    /// Returns how many files were parsed. Stops early when `stop()` is true.
+    pub fn warm_index(&mut self, stop: &dyn Fn() -> bool) -> usize {
+        let Some(index) = &mut self.index else {
+            return 0;
+        };
+        let known = index.stamps();
+        let start = self.file_reads;
+        let envelopes = self.envelopes.clone();
+        for (n, env) in envelopes.iter().enumerate() {
+            if n % 256 == 0 && stop() {
+                break;
+            }
+            let Some((id, path, meta)) = env
+                .copy_ids
+                .iter()
+                .find_map(|&id| self.emlx_file(id).map(|(p, m)| (id, p, m)))
+            else {
+                continue;
+            };
+            let stamp = index::stamp(&path, &meta);
+            if known.get(&id) != Some(&stamp) {
+                self.parse_and_index(id, stamp, &path);
+            }
+        }
+        self.flush_index();
+        self.file_reads - start
+    }
+
+    fn parse_and_index(&mut self, id: i64, stamp: i64, path: &Path) -> Option<String> {
+        self.file_reads += 1;
+        let text = std::fs::read(path)
+            .ok()
+            .and_then(|raw| parse_emlx(&raw))
+            .map(|c| c.searchable.to_lowercase());
+        if let Some(i) = &mut self.index {
+            i.put(id, stamp, text.as_deref());
+        }
+        text
     }
 
     pub fn content(&mut self, copy_ids: &[i64]) -> Result<Content> {

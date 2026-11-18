@@ -28,6 +28,7 @@ pub struct PreviewReport {
     pub total: usize,
     pub visible: usize,
     pub denied: usize,
+    /// Message files parsed (not served from the text index).
     pub body_reads: usize,
     /// Visible and denied messages, newest first (capped).
     pub rows: Vec<PreviewRow>,
@@ -64,17 +65,14 @@ impl Preview {
             total: envelopes.len(),
             ..Default::default()
         };
+        let reads_at_start = self.store.file_reads();
         for (i, env) in envelopes.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 r.cancelled = true;
                 break;
             }
             let store = &mut self.store;
-            let reads = &mut r.body_reads;
-            let mut body = LazyBody::new(|| {
-                *reads += 1;
-                store.text(&env.copy_ids)
-            });
+            let mut body = LazyBody::new(|n| store.text_contains(&env.copy_ids, n));
             let verdict = matcher.evaluate(env, &mut body);
             drop(body);
             match verdict {
@@ -99,10 +97,12 @@ impl Preview {
                 });
             }
             r.scanned = i + 1;
+            r.body_reads = self.store.file_reads() - reads_at_start;
             if i % 500 == 0 {
                 progress(&r);
             }
         }
+        self.store.flush_index();
         progress(&r);
         Ok(r)
     }

@@ -5,6 +5,7 @@
 //! * [`Preview`]: for the policy editor, to test a draft policy on your mail.
 
 pub mod gateway;
+pub mod index;
 pub mod matcher;
 pub mod policy;
 pub mod preview;
@@ -15,3 +16,27 @@ pub use matcher::Verdict;
 pub use policy::{Policy, Rule, Settings};
 pub use preview::{Preview, PreviewRow};
 pub use store::Envelope;
+
+/// Keep the text index filled in the background: index all mail once, then
+/// pick up new or changed messages every `interval`. Errors are logged and
+/// retried; indexing never affects what is visible, only how fast it is.
+pub fn spawn_index_warmer(interval: std::time::Duration) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        loop {
+            match store::Store::open_default() {
+                Ok(mut s) => {
+                    let t = std::time::Instant::now();
+                    let n = s.warm_index(&|| false);
+                    if n > 0 {
+                        eprintln!(
+                            "mailfilter: indexed {n} messages in {:.1}s",
+                            t.elapsed().as_secs_f64()
+                        );
+                    }
+                }
+                Err(e) => eprintln!("mailfilter: index warm-up skipped: {e:#}"),
+            }
+            std::thread::sleep(interval);
+        }
+    })
+}

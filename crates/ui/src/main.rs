@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+mod devshot;
 
 use eframe::egui::{self, Color32, RichText};
 use mailfilter_core::preview::PreviewReport;
@@ -60,6 +62,21 @@ struct App {
     auto_preview: bool,
     last_edit: Option<Instant>,
     filter_text: String,
+    devshot: Option<devshot::DevShot>,
+
+    /// Modification time of the policy file when we last loaded or saved it.
+    file_mtime: Option<SystemTime>,
+    last_disk_check: Instant,
+    /// The file changed on disk while we have unsaved edits.
+    disk_conflict: bool,
+    confirm_close: bool,
+    allow_close: bool,
+    undoer: egui::util::undoer::Undoer<Policy>,
+    title: String,
+}
+
+fn mtime(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 impl App {
@@ -82,9 +99,28 @@ impl App {
             auto_preview: true,
             last_edit: Some(Instant::now() - PREVIEW_DEBOUNCE),
             filter_text: String::new(),
+            devshot: devshot::DevShot::from_env(),
+            file_mtime: None,
+            last_disk_check: Instant::now(),
+            disk_conflict: false,
+            confirm_close: false,
+            allow_close: false,
+            undoer: egui::util::undoer::Undoer::default(),
+            title: String::new(),
         };
+        app.file_mtime = mtime(&app.path);
         if !app.policy.allow.is_empty() {
             app.selection = Selection::Allow(0);
+        }
+        match std::env::var("MAILFILTER_UI_SHOT_VIEW").as_deref() {
+            Ok("settings") => app.selection = Selection::Settings,
+            Ok(v) if v.starts_with("deny:") => {
+                app.selection = Selection::Deny(v[5..].parse().unwrap_or(0))
+            }
+            Ok(v) if v.starts_with("allow:") => {
+                app.selection = Selection::Allow(v[6..].parse().unwrap_or(0))
+            }
+            _ => {}
         }
         app
     }
@@ -104,6 +140,8 @@ impl App {
         match p.save(&self.path) {
             Ok(()) => {
                 self.saved = p;
+                self.file_mtime = mtime(&self.path);
+                self.disk_conflict = false;
                 self.status = Some((
                     "Saved. The MCP server picks up changes immediately.".into(),
                     false,
@@ -114,14 +152,122 @@ impl App {
     }
 
     fn revert(&mut self) {
+        if self.load_from_disk() {
+            self.status = Some(("Reverted to the saved file.".into(), false));
+        }
+    }
+
+    /// Replace the editor contents with the file on disk. Keeps the selection
+    /// when it still exists.
+    fn load_from_disk(&mut self) -> bool {
         match Policy::load(&self.path) {
             Ok(p) => {
+                self.undoer.add_undo(&self.policy);
                 self.policy = p;
-                self.selection = Selection::Settings;
-                self.status = Some(("Reverted to the saved file.".into(), false));
+                self.saved = self.normalized();
+                self.file_mtime = mtime(&self.path);
+                self.disk_conflict = false;
+                let valid = match self.selection {
+                    Selection::Allow(i) => i < self.policy.allow.len(),
+                    Selection::Deny(i) => i < self.policy.deny.len(),
+                    Selection::Settings => true,
+                };
+                if !valid {
+                    self.selection = Selection::Settings;
+                }
                 self.edited();
+                true
             }
-            Err(e) => self.status = Some((format!("{e:#}"), true)),
+            Err(e) => {
+                self.status = Some((format!("{e:#}"), true));
+                false
+            }
+        }
+    }
+
+    /// Notice edits made to the policy file by something else.
+    fn check_disk(&mut self) {
+        if self.last_disk_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_disk_check = Instant::now();
+        let now = mtime(&self.path);
+        if now == self.file_mtime || self.disk_conflict {
+            return;
+        }
+        if self.dirty() {
+            self.disk_conflict = true;
+        } else if self.load_from_disk() {
+            self.status = Some((
+                "Reloaded: the policy file was changed outside the editor.".into(),
+                false,
+            ));
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(p) = self.undoer.undo(&self.policy) {
+            self.policy = p.clone();
+            self.edited();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(p) = self.undoer.redo(&self.policy) {
+            self.policy = p.clone();
+            self.edited();
+        }
+    }
+
+    /// Unsaved-changes prompt when the window is closed, and the conflict
+    /// banner's companion modal.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty() && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        if !self.confirm_close {
+            return;
+        }
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Save changes before closing?");
+            ui.add_space(4.0);
+            ui.label("Your unsaved changes to the filter will be lost.");
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Don't Save").clicked() {
+                    choice = Some(2);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        choice = Some(0);
+                    }
+                });
+            });
+        });
+        match choice {
+            Some(1) => {
+                self.save();
+                if !self.dirty() {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                self.confirm_close = false;
+            }
+            Some(2) => {
+                self.allow_close = true;
+                self.confirm_close = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(_) => self.confirm_close = false,
+            None => {}
         }
     }
 
@@ -193,6 +339,9 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(d) = &mut self.devshot {
+            d.tick(&ctx);
+        }
         if ctx.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
                 egui::Modifiers::COMMAND,
@@ -200,6 +349,34 @@ impl eframe::App for App {
             ))
         }) {
             self.save();
+        }
+        // App-level undo when no text field is focused (text fields keep
+        // their own undo while editing).
+        if ctx.memory(|m| m.focused().is_none()) {
+            let redo = egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            );
+            let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+            if ctx.input_mut(|i| i.consume_shortcut(&redo)) {
+                self.redo();
+            } else if ctx.input_mut(|i| i.consume_shortcut(&undo)) {
+                self.undo();
+            }
+        }
+        self.check_disk();
+        self.handle_close(&ctx);
+        let title = format!(
+            "{}{} — Mail Filter",
+            if self.dirty() { "● " } else { "" },
+            self.path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        );
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
         }
 
         // Debounced auto-preview.
@@ -239,6 +416,8 @@ impl eframe::App for App {
                 Selection::Deny(i) => self.rule_editor(ui, false, i),
             });
         });
+        let now = ctx.input(|i| i.time);
+        self.undoer.feed_state(now, &self.policy);
     }
 }
 
@@ -259,6 +438,27 @@ impl App {
             if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
                 self.revert();
             }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    self.undoer.has_undo(&self.policy),
+                    egui::Button::new("Undo"),
+                )
+                .on_hover_text("⌘Z")
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(
+                    self.undoer.has_redo(&self.policy),
+                    egui::Button::new("Redo"),
+                )
+                .on_hover_text("⇧⌘Z")
+                .clicked()
+            {
+                self.redo();
+            }
             if dirty {
                 ui.label(RichText::new("● unsaved changes").color(Color32::from_rgb(230, 160, 40)));
             }
@@ -270,6 +470,19 @@ impl App {
                 );
             });
         });
+        if self.disk_conflict {
+            let warn = Color32::from_rgb(230, 160, 40);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("⚠ The policy file was changed outside the editor while you have unsaved edits.").color(warn));
+                if ui.button("Load file (discard my edits)").clicked() {
+                    self.load_from_disk();
+                }
+                if ui.button("Keep my edits").on_hover_text("Saving will overwrite the file.").clicked() {
+                    self.disk_conflict = false;
+                    self.file_mtime = mtime(&self.path);
+                }
+            });
+        }
         if let Some((msg, err)) = &self.status {
             let color = if *err {
                 Color32::from_rgb(220, 70, 70)

@@ -127,9 +127,25 @@ Attachments Mail has never downloaded show as `available: false`.
 Asking for a message the policy hides returns the same "message not found"
 error as asking for one that doesn't exist.
 
-Text searches and `body_contains` rules have to open message files. A single
-search stops after about 1,500 of them and returns a `next_cursor` to continue
-from.
+## The text index
+
+Text searches and `body_contains` rules need each message's text. Parsing
+every message file is slow (about a minute for 120k messages), so the text
+is cached in `~/Library/Application Support/mailfilter/text-index.sqlite`
+(override with `MAILFILTER_INDEX`). The MCP server fills it in the background
+at startup and every 10 minutes, and anything that reads a file adds it.
+
+- Entries are keyed by the message file's name, size and modification time,
+  so a changed file is parsed again. Matching through the index gives the same
+  results as reading the files.
+- On a 120k-message mailbox: a preview with a new phrase takes about 2 s, and
+  re-runs with the same phrases take under 1 s. Searches no longer stop early
+  once the index is filled; a single search still parses at most about 1,500
+  files that aren't indexed yet.
+- The index holds the text of **all** your mail, not just what the policy
+  allows (owner-only file permissions; about 6 KB per message). Keep it out of
+  Claude's reach: it's in the same folder as the policy, which the sandbox
+  settings below deny. Delete the file at any time; it is rebuilt.
 
 ## Connecting
 

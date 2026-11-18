@@ -1,7 +1,6 @@
 //! The policy-enforcing gateway. This is the only way the MCP server reaches
 //! mail: every message it returns has passed [`Matcher::evaluate`].
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +13,8 @@ use crate::matcher::{LazyBody, Matcher, address_matches, contains_ci};
 use crate::policy::Policy;
 use crate::store::{Envelope, Store};
 
-/// Upper bound on message files read during one search.
+/// Upper bound on message files parsed during one search (text-index hits
+/// are cheap and don't count).
 const BODY_READ_BUDGET: usize = 1500;
 const MAX_LIMIT: usize = 100;
 const MAX_THREAD: usize = 25;
@@ -189,7 +189,7 @@ impl Gateway {
             .map(str::to_lowercase);
 
         let envelopes = Arc::clone(&self.envelopes);
-        let reads = Cell::new(0usize);
+        let reads_at_start = self.store.file_reads();
         let mut out = Vec::new();
         let mut next_cursor = None;
         let mut note = self.policy_error.clone();
@@ -199,7 +199,7 @@ impl Gateway {
             if cursor.is_some_and(|c| key >= c) {
                 continue;
             }
-            if reads.get() >= BODY_READ_BUDGET {
+            if self.store.file_reads() - reads_at_start >= BODY_READ_BUDGET {
                 next_cursor = Some(format_cursor(key));
                 note.get_or_insert_with(|| {
                     "Stopped early to bound work; call again with next_cursor for older mail."
@@ -229,10 +229,7 @@ impl Gateway {
                 verdicts,
                 ..
             } = self;
-            let mut body = LazyBody::new(|| {
-                reads.set(reads.get() + 1);
-                store.text(&env.copy_ids)
-            });
+            let mut body = LazyBody::new(|n| store.text_contains(&env.copy_ids, n));
             if !check(policy, verdicts, env, &mut body) {
                 continue;
             }
@@ -241,7 +238,7 @@ impl Gateway {
                     || env.from_address.to_lowercase().contains(t)
                     || env.from_name.to_lowercase().contains(t)
                     || env.snippet.to_lowercase().contains(t);
-                if !header_hit && !body.get().is_some_and(|b| b.contains(t.as_str())) {
+                if !header_hit && body.contains_any(std::slice::from_ref(t)) != Some(true) {
                     continue;
                 }
             }
@@ -251,6 +248,7 @@ impl Gateway {
                 break;
             }
         }
+        self.store.flush_index();
         Ok(SearchResult {
             messages: out,
             next_cursor,
@@ -279,7 +277,7 @@ impl Gateway {
             verdicts,
             ..
         } = self;
-        let mut body = LazyBody::new(|| store.text(&env.copy_ids));
+        let mut body = LazyBody::new(|n| store.text_contains(&env.copy_ids, n));
         let visible = check(policy, verdicts, &env, &mut body);
         drop(body);
         if visible {
@@ -389,7 +387,7 @@ impl Gateway {
                 verdicts,
                 ..
             } = self;
-            let mut body = LazyBody::new(|| store.text(&env.copy_ids));
+            let mut body = LazyBody::new(|n| store.text_contains(&env.copy_ids, n));
             if check(policy, verdicts, env, &mut body) {
                 visible.push(env.clone());
             }
@@ -666,8 +664,10 @@ mod store_tests {
         );
         let policy_path = dir.path().join("policy.toml");
         std::fs::write(&policy_path, policy).unwrap();
-        let g = Gateway::with_store(Store::open(dir.path().to_path_buf()).unwrap(), policy_path)
-            .unwrap();
+        let store = Store::open(dir.path().to_path_buf())
+            .unwrap()
+            .with_index(&dir.path().join("index.sqlite"));
+        let g = Gateway::with_store(store, policy_path).unwrap();
         (dir, g)
     }
 
@@ -903,5 +903,48 @@ mod store_tests {
                 .to_string()
                 .contains("limit")
         );
+    }
+
+    #[test]
+    fn text_index_serves_repeat_searches_identically() {
+        let (_d, mut g) = gateway(POLICY);
+        let first = ids(&g.search(&SearchQuery::default()).unwrap());
+        let parsed = g.store.file_reads();
+        assert!(parsed > 0);
+        // A fresh gateway on the same index: no verdict cache, files untouched.
+        g.verdicts.clear();
+        let again = ids(&g.search(&SearchQuery::default()).unwrap());
+        assert_eq!(again, first);
+        assert_eq!(
+            g.store.file_reads(),
+            parsed,
+            "second run served from the index"
+        );
+        let q = SearchQuery {
+            text: Some("pay now".into()),
+            ..Default::default()
+        };
+        assert_eq!(ids(&g.search(&q).unwrap()), vec![1]);
+        let after_text = g.store.file_reads();
+        assert_eq!(ids(&g.search(&q).unwrap()), vec![1]);
+        assert_eq!(
+            g.store.file_reads(),
+            after_text,
+            "repeat text search served from the index"
+        );
+    }
+
+    #[test]
+    fn changed_file_is_reindexed() {
+        let (d, mut g) = gateway(POLICY);
+        assert_eq!(ids(&g.search(&SearchQuery::default()).unwrap()), vec![8, 1]);
+        // Message 8 is visible only through its text ("project-x"). Rewrite it.
+        let path = d.path().join("ACC/INBOX.mbox/X/Data/Messages/8.emlx");
+        let raw =
+            "From: carol@other.com\r\nTo: me@me.com\r\nSubject: Notes\r\n\r\nnothing relevant\r\n";
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, format!("{}\n{}<plist/>", raw.len(), raw)).unwrap();
+        g.verdicts.clear();
+        assert_eq!(ids(&g.search(&SearchQuery::default()).unwrap()), vec![1]);
     }
 }
