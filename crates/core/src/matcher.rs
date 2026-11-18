@@ -107,6 +107,138 @@ impl<'p> Matcher<'p> {
         }
         Verdict::Allowed(allow_idx)
     }
+
+    /// Which enabled rules match, as bitmasks over rule indices (rules past
+    /// index 63 are not reported). Used for per-rule counts and filtering in
+    /// the editor; visibility is always decided by [`Self::evaluate`].
+    pub fn rule_hits(&self, env: &Envelope, body: &mut LazyBody) -> (u64, u64) {
+        let mask = |rules: &[Rule], unavailable: bool, body: &mut LazyBody| {
+            rules.iter().enumerate().take(64).fold(0u64, |m, (i, r)| {
+                if r.enabled && rule_matches(r, env, body, unavailable) {
+                    m | (1 << i)
+                } else {
+                    m
+                }
+            })
+        };
+        (
+            mask(&self.policy.allow, false, body),
+            mask(&self.policy.deny, true, body),
+        )
+    }
+
+    /// A per-condition account of how the policy treats this message.
+    pub fn explain(&self, env: &Envelope, body: &mut LazyBody) -> Explanation {
+        let verdict = self.evaluate(env, body);
+        let excluded_reason = if env.date_received < self.since {
+            Some(format!(
+                "Received before {}",
+                self.policy.settings.since.trim()
+            ))
+        } else {
+            env.mailboxes
+                .iter()
+                .find(|m| self.mailbox_excluded(m))
+                .map(|m| format!("In excluded mailbox \"{m}\""))
+        };
+        let explain_rules = |rules: &[Rule], deny: bool, body: &mut LazyBody| {
+            rules
+                .iter()
+                .enumerate()
+                .map(|(index, r)| explain_rule(r, index, deny, env, body))
+                .collect()
+        };
+        Explanation {
+            verdict,
+            excluded_reason,
+            allow: explain_rules(&self.policy.allow, false, body),
+            deny: explain_rules(&self.policy.deny, true, body),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CondState {
+    Pass,
+    Fail,
+    /// The message text could not be read.
+    Unavailable,
+}
+
+#[derive(Debug, Clone)]
+pub struct CondResult {
+    /// "From", "To / Cc", "Subject", "Text".
+    pub field: &'static str,
+    pub values: Vec<String>,
+    pub state: CondState,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleExplanation {
+    pub index: usize,
+    pub name: String,
+    pub enabled: bool,
+    pub matched: bool,
+    pub conditions: Vec<CondResult>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Explanation {
+    pub verdict: Verdict,
+    pub excluded_reason: Option<String>,
+    pub allow: Vec<RuleExplanation>,
+    pub deny: Vec<RuleExplanation>,
+}
+
+fn explain_rule(
+    rule: &Rule,
+    index: usize,
+    deny: bool,
+    env: &Envelope,
+    body: &mut LazyBody,
+) -> RuleExplanation {
+    let mut conditions = Vec::new();
+    let mut push = |field, values: &[String], state| {
+        let values: Vec<String> = active(values).map(String::from).collect();
+        if !values.is_empty() {
+            conditions.push(CondResult {
+                field,
+                values,
+                state,
+            });
+        }
+    };
+    let pass = |b: bool| if b { CondState::Pass } else { CondState::Fail };
+    push(
+        "From",
+        &rule.from,
+        pass(active(&rule.from).any(|p| address_matches(p, &env.from_address))),
+    );
+    push(
+        "To / Cc",
+        &rule.to,
+        pass(active(&rule.to).any(|p| env.recipients.iter().any(|r| address_matches(p, r)))),
+    );
+    push(
+        "Subject",
+        &rule.subject_contains,
+        pass(active(&rule.subject_contains).any(|s| contains_ci(&env.subject, s))),
+    );
+    if rule.needs_body() {
+        let needles: Vec<String> = active(&rule.body_contains).map(str::to_lowercase).collect();
+        let state = match body.contains_any(&needles) {
+            Some(b) => pass(b),
+            None => CondState::Unavailable,
+        };
+        push("Text", &rule.body_contains, state);
+    }
+    RuleExplanation {
+        index,
+        name: rule.name.clone(),
+        enabled: rule.enabled,
+        matched: rule.enabled && rule_matches(rule, env, body, deny),
+        conditions,
+    }
 }
 
 fn first_match(rules: &[Rule], env: &Envelope, body: &mut LazyBody) -> Option<usize> {
@@ -209,6 +341,7 @@ mod tests {
             date_received: 1_700_000_000,
             read: false,
             flagged: false,
+            has_attachments: false,
         }
     }
 

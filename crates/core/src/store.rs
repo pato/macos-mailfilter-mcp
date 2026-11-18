@@ -32,6 +32,8 @@ pub struct Envelope {
     pub date_received: i64,
     pub read: bool,
     pub flagged: bool,
+    /// Mail's index lists attachments for this message.
+    pub has_attachments: bool,
 }
 
 /// Parsed content of one `.emlx` file.
@@ -88,10 +90,16 @@ pub struct Store {
     file_reads: usize,
     /// phrase -> message id -> (stamp, contains?) ; `None` = text unavailable.
     probe_memo: HashMap<String, HashMap<i64, (i64, Option<bool>)>>,
+    /// During a bulk pass: message id -> (copy id, path, stamp), so each file
+    /// is stat'ed once per pass rather than once per check.
+    pass_stamps: Option<HashMap<i64, Option<FileStamp>>>,
 }
 
 /// Each memoized phrase costs ~25 bytes per indexed message.
 const MAX_MEMO_PHRASES: usize = 32;
+
+/// (copy id, message file, stamp).
+type FileStamp = (i64, PathBuf, i64);
 
 const RECHECK: Duration = Duration::from_secs(5);
 const RESCAN_FILES: Duration = Duration::from_secs(30);
@@ -148,6 +156,7 @@ impl Store {
             index: None,
             file_reads: 0,
             probe_memo: HashMap::new(),
+            pass_stamps: None,
         };
         s.refresh()?;
         Ok(s)
@@ -243,10 +252,7 @@ impl Store {
     /// finally the message file (which is then indexed). All three are keyed
     /// by the file's current stamp, so they agree with parsing the file.
     pub fn text_contains(&mut self, copy_ids: &[i64], needles: &[String]) -> Option<bool> {
-        let (id, path, meta) = copy_ids
-            .iter()
-            .find_map(|&id| self.emlx_file(id).map(|(p, m)| (id, p, m)))?;
-        let stamp = index::stamp(&path, &meta);
+        let (id, path, stamp) = self.current_file(copy_ids)?;
         let mut unknown = Vec::new();
         for n in needles {
             let memo = self.probe_memo.get(n).and_then(|m| m.get(&id));
@@ -314,6 +320,34 @@ impl Store {
             }
         }
         answer
+    }
+
+    /// The message file of the first copy that has one, with its stamp.
+    fn current_file(&mut self, copy_ids: &[i64]) -> Option<FileStamp> {
+        let key = *copy_ids.first()?;
+        if let Some(hit) = self.pass_stamps.as_ref().and_then(|m| m.get(&key)) {
+            return hit.clone();
+        }
+        let found = copy_ids.iter().find_map(|&id| {
+            self.emlx_file(id).map(|(p, m)| {
+                let stamp = index::stamp(&p, &m);
+                (id, p, stamp)
+            })
+        });
+        if let Some(m) = &mut self.pass_stamps {
+            m.insert(key, found.clone());
+        }
+        found
+    }
+
+    /// Start / end a bulk pass (a preview run): file stamps are taken once
+    /// per message for the duration of the pass.
+    pub fn begin_pass(&mut self) {
+        self.pass_stamps = Some(HashMap::new());
+    }
+
+    pub fn end_pass(&mut self) {
+        self.pass_stamps = None;
     }
 
     /// Index every message whose text isn't indexed yet (or changed).
@@ -507,6 +541,14 @@ fn load_envelopes(db_path: &Path) -> Result<Vec<Envelope>> {
         let (m, a) = row?;
         recipients.entry(m).or_default().push(a);
     }
+    // Optional: absent in minimal stores (tests).
+    let with_attachments: std::collections::HashSet<i64> = conn
+        .prepare("SELECT DISTINCT message FROM attachments")
+        .and_then(|mut st| {
+            st.query_map([], |r| r.get::<_, i64>(0))
+                .map(|rows| rows.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
 
     let mut stmt = conn.prepare(
         "SELECT m.ROWID, m.global_message_id, m.conversation_id, mb.url,
@@ -539,6 +581,7 @@ fn load_envelopes(db_path: &Path) -> Result<Vec<Envelope>> {
             date_received: r.get(8)?,
             read: r.get::<_, i64>(9)? != 0,
             flagged: r.get::<_, i64>(10)? != 0,
+            has_attachments: false,
         })
     })?;
     for row in rows {
@@ -550,6 +593,7 @@ fn load_envelopes(db_path: &Path) -> Result<Vec<Envelope>> {
             let first = &mut out[i];
             first.mailboxes.append(&mut e.mailboxes);
             first.copy_ids.push(e.id);
+            first.has_attachments |= with_attachments.contains(&e.id);
             for r in recips {
                 if !first.recipients.contains(&r) {
                     first.recipients.push(r);
@@ -558,6 +602,7 @@ fn load_envelopes(db_path: &Path) -> Result<Vec<Envelope>> {
             continue;
         }
         e.recipients = recips;
+        e.has_attachments = with_attachments.contains(&e.id);
         index.insert(e.global_id, out.len());
         out.push(e);
     }

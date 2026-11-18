@@ -7,10 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 mod devshot;
+mod preview_panel;
+mod rules;
+mod settings;
+mod style;
 
-use eframe::egui::{self, Color32, RichText};
-use mailfilter_core::preview::PreviewReport;
-use mailfilter_core::{Policy, Preview, Rule, Verdict};
+use eframe::egui::{self, RichText};
+use mailfilter_core::{Policy, Preview, PreviewReport};
+
+use preview_panel::{Detail, ListCache, PreviewTab};
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -43,9 +48,13 @@ enum Selection {
 #[derive(Default)]
 struct PreviewShared {
     running: bool,
-    report: Option<PreviewReport>,
-    /// The policy the current/last report was computed for.
+    /// (scanned, total) of the run in progress.
+    progress: (usize, usize),
+    report: Option<Arc<PreviewReport>>,
+    /// The policy `report` was computed for.
     policy: Option<Policy>,
+    /// Report for the saved policy, to show what unsaved edits change.
+    saved: Option<(Policy, Arc<PreviewReport>)>,
     error: Option<String>,
 }
 
@@ -62,6 +71,12 @@ struct App {
     auto_preview: bool,
     last_edit: Option<Instant>,
     filter_text: String,
+    preview_tab: PreviewTab,
+    /// Restrict the preview to the selected rule's matches.
+    rule_filter: bool,
+    selected_row: Option<i64>,
+    detail: Option<Detail>,
+    list_cache: Option<ListCache>,
     devshot: Option<devshot::DevShot>,
 
     /// Modification time of the policy file when we last loaded or saved it.
@@ -99,6 +114,11 @@ impl App {
             auto_preview: true,
             last_edit: Some(Instant::now() - PREVIEW_DEBOUNCE),
             filter_text: String::new(),
+            preview_tab: PreviewTab::Visible,
+            rule_filter: true,
+            selected_row: None,
+            detail: None,
+            list_cache: None,
             devshot: devshot::DevShot::from_env(),
             file_mtime: None,
             last_disk_check: Instant::now(),
@@ -121,6 +141,29 @@ impl App {
                 app.selection = Selection::Allow(v[6..].parse().unwrap_or(0))
             }
             _ => {}
+        }
+        // Dev hooks for screenshots (see devshot.rs).
+        if let Ok(id) = std::env::var("MAILFILTER_UI_SHOT_ROW") {
+            app.selected_row = id.parse().ok();
+        }
+        match std::env::var("MAILFILTER_UI_SHOT_TAB").as_deref() {
+            Ok("hidden") => app.preview_tab = PreviewTab::Hidden,
+            Ok("all") => app.preview_tab = PreviewTab::All,
+            Ok("blocked") => app.preview_tab = PreviewTab::Blocked,
+            _ => {}
+        }
+        if let Ok(i) = std::env::var("MAILFILTER_UI_SHOT_DISABLE") {
+            if let Some(r) = i
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| app.policy.allow.get_mut(i))
+            {
+                r.enabled = false;
+            }
+            app.preview_tab = PreviewTab::Changes;
+        }
+        if std::env::var("MAILFILTER_UI_SHOT_NORULEFILTER").is_ok() {
+            app.rule_filter = false;
         }
         app
     }
@@ -275,19 +318,27 @@ impl App {
         self.last_edit = Some(Instant::now());
     }
 
+    /// Whether the shown preview matches the current draft (and, with
+    /// unsaved edits, the saved policy too).
+    fn preview_current(&self) -> bool {
+        let s = self.shared.lock().unwrap();
+        let draft = self.normalized();
+        s.policy.as_ref() == Some(&draft)
+            && (draft == self.saved || s.saved.as_ref().is_some_and(|(p, _)| *p == self.saved))
+    }
+
     fn start_preview(&mut self, ctx: &egui::Context) {
-        let policy = self.normalized();
-        {
-            let s = self.shared.lock().unwrap();
-            if s.running || s.policy.as_ref() == Some(&policy) {
-                if s.running {
-                    // Restart with the new policy once the current run stops.
-                    self.cancel.store(true, Ordering::Relaxed);
-                }
-                return;
-            }
+        if self.shared.lock().unwrap().running {
+            // Restart with the new policy once the current run stops.
+            self.cancel.store(true, Ordering::Relaxed);
+            return;
         }
         self.last_edit = None;
+        if self.preview_current() {
+            return;
+        }
+        let draft = self.normalized();
+        let saved = self.saved.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
         let (cancel, shared, preview, ctx) = (
             self.cancel.clone(),
@@ -298,7 +349,6 @@ impl App {
         {
             let mut s = shared.lock().unwrap();
             s.running = true;
-            s.policy = Some(policy.clone());
             s.error = None;
         }
         std::thread::spawn(move || {
@@ -315,22 +365,47 @@ impl App {
                     }
                 }
             }
-            let progress = |r: &PreviewReport| {
-                shared.lock().unwrap().report = Some(r.clone());
+            let pv = guard.as_mut().unwrap();
+            let progress = |done, total| {
+                shared.lock().unwrap().progress = (done, total);
                 ctx.request_repaint();
             };
-            let result = guard.as_mut().unwrap().run(&policy, &cancel, &progress);
-            let mut s = shared.lock().unwrap();
-            s.running = false;
-            match result {
-                Ok(r) => {
-                    if r.cancelled {
-                        s.policy = None; // force a re-run
+            let finish = |result: anyhow::Result<PreviewReport>, policy: Policy, is_draft: bool| {
+                let mut s = shared.lock().unwrap();
+                match result {
+                    Ok(r) if r.cancelled => false,
+                    Ok(r) => {
+                        let r = Arc::new(r);
+                        if is_draft {
+                            if policy == saved {
+                                s.saved = Some((policy.clone(), r.clone()));
+                            }
+                            s.report = Some(r);
+                            s.policy = Some(policy);
+                        } else {
+                            s.saved = Some((policy, r));
+                        }
+                        true
                     }
-                    s.report = Some(r);
+                    Err(e) => {
+                        s.error = Some(format!("{e:#}"));
+                        false
+                    }
                 }
-                Err(e) => s.error = Some(format!("{e:#}")),
+            };
+            let ok = finish(pv.run(&draft, &cancel, &progress), draft.clone(), true);
+            let need_saved = ok
+                && draft != saved
+                && shared
+                    .lock()
+                    .unwrap()
+                    .saved
+                    .as_ref()
+                    .is_none_or(|(p, _)| *p != saved);
+            if need_saved {
+                finish(pv.run(&saved, &cancel, &progress), saved.clone(), false);
             }
+            shared.lock().unwrap().running = false;
             ctx.request_repaint();
         });
     }
@@ -389,12 +464,10 @@ impl eframe::App for App {
                     ctx.request_repaint_after(wait);
                 }
             }
-            if self.last_edit.is_none() && !self.shared.lock().unwrap().running {
+            let running = self.shared.lock().unwrap().running;
+            if self.last_edit.is_none() && !running && !self.preview_current() {
                 // A cancelled run (because of an edit) needs a restart.
-                let stale = self.shared.lock().unwrap().policy.as_ref() != Some(&self.normalized());
-                if stale {
-                    self.start_preview(&ctx);
-                }
+                self.start_preview(&ctx);
             }
         }
 
@@ -404,10 +477,11 @@ impl eframe::App for App {
             .default_size(250.0)
             .min_size(200.0)
             .show(ui, |ui| self.rule_list(ui));
+        self.update_detail();
         egui::Panel::bottom("preview")
             .resizable(true)
-            .default_size(300.0)
-            .min_size(140.0)
+            .default_size(340.0)
+            .min_size(160.0)
             .show(ui, |ui| self.preview_panel(ui, &ctx));
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.selection {
@@ -460,7 +534,7 @@ impl App {
                 self.redo();
             }
             if dirty {
-                ui.label(RichText::new("● unsaved changes").color(Color32::from_rgb(230, 160, 40)));
+                ui.label(RichText::new("● unsaved changes").color(style::AMBER));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -471,7 +545,7 @@ impl App {
             });
         });
         if self.disk_conflict {
-            let warn = Color32::from_rgb(230, 160, 40);
+            let warn = style::AMBER;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("⚠ The policy file was changed outside the editor while you have unsaved edits.").color(warn));
                 if ui.button("Load file (discard my edits)").clicked() {
@@ -484,395 +558,12 @@ impl App {
             });
         }
         if let Some((msg, err)) = &self.status {
-            let color = if *err {
-                Color32::from_rgb(220, 70, 70)
-            } else {
-                Color32::from_rgb(90, 170, 90)
-            };
+            let color = if *err { style::RED } else { style::GREEN };
             ui.label(RichText::new(msg).color(color));
         }
         for w in self.normalized().warnings() {
-            ui.label(RichText::new(format!("⚠ {w}")).color(Color32::from_rgb(230, 160, 40)));
+            ui.label(RichText::new(format!("⚠ {w}")).color(style::AMBER));
         }
         ui.add_space(4.0);
     }
-
-    fn rule_list(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        if ui
-            .selectable_label(self.selection == Selection::Settings, "⚙ Settings")
-            .clicked()
-        {
-            self.selection = Selection::Settings;
-        }
-        ui.add_space(8.0);
-        let mut changed = false;
-        for allow in [true, false] {
-            ui.horizontal(|ui| {
-                ui.strong(if allow { "Allow rules" } else { "Deny rules" });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("＋ Add").clicked() {
-                        let rules = if allow {
-                            &mut self.policy.allow
-                        } else {
-                            &mut self.policy.deny
-                        };
-                        rules.push(Rule {
-                            name: format!("Rule {}", rules.len() + 1),
-                            ..Default::default()
-                        });
-                        let i = rules.len() - 1;
-                        self.selection = if allow {
-                            Selection::Allow(i)
-                        } else {
-                            Selection::Deny(i)
-                        };
-                        changed = true;
-                    }
-                });
-            });
-            ui.label(
-                RichText::new(if allow {
-                    "Mail matching any of these is visible…"
-                } else {
-                    "…unless it matches any of these."
-                })
-                .small()
-                .weak(),
-            );
-            let rules = if allow {
-                &mut self.policy.allow
-            } else {
-                &mut self.policy.deny
-            };
-            if rules.is_empty() {
-                ui.label(RichText::new("  (none)").weak());
-            }
-            for (i, rule) in rules.iter_mut().enumerate() {
-                let sel = if allow {
-                    Selection::Allow(i)
-                } else {
-                    Selection::Deny(i)
-                };
-                ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut rule.enabled, "").changed();
-                    let mut text = RichText::new(if rule.name.trim().is_empty() {
-                        "(unnamed)"
-                    } else {
-                        &rule.name
-                    });
-                    if !rule.enabled {
-                        text = text.weak().strikethrough();
-                    }
-                    if ui.selectable_label(self.selection == sel, text).clicked() {
-                        self.selection = sel;
-                    }
-                });
-            }
-            ui.add_space(10.0);
-        }
-        if changed {
-            self.edited();
-        }
-    }
-
-    fn rule_editor(&mut self, ui: &mut egui::Ui, allow: bool, i: usize) {
-        let rules = if allow {
-            &mut self.policy.allow
-        } else {
-            &mut self.policy.deny
-        };
-        let Some(rule) = rules.get_mut(i) else {
-            self.selection = Selection::Settings;
-            return;
-        };
-        let mut changed = false;
-        let mut delete = false;
-        let mut duplicate = false;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(if allow { "Allow rule" } else { "Deny rule" });
-            changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut rule.name)
-                        .desired_width(260.0)
-                        .hint_text("Name"),
-                )
-                .changed();
-            changed |= ui.checkbox(&mut rule.enabled, "Enabled").changed();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                delete = ui.button("🗑 Delete").clicked();
-                duplicate = ui.button("Duplicate").clicked();
-            });
-        });
-        ui.label(
-            RichText::new("Every filled-in field must match. Within a field, one line per value; any line may match.")
-                .weak(),
-        );
-        ui.add_space(8.0);
-        let addr_hint = "One per line: bob@acme.com, *@acme.com, or acme.com (domain + subdomains)";
-        changed |= lines_edit(ui, "From (sender)", addr_hint, &mut rule.from);
-        changed |= lines_edit(ui, "To / Cc (recipient)", addr_hint, &mut rule.to);
-        changed |= lines_edit(
-            ui,
-            "Subject contains",
-            "One phrase per line, case-insensitive",
-            &mut rule.subject_contains,
-        );
-        changed |= lines_edit(
-            ui,
-            "Text contains",
-            "One phrase per line, case-insensitive. Requires reading the message body.",
-            &mut rule.body_contains,
-        );
-        if !rule.has_conditions() {
-            ui.label(
-                RichText::new("This rule has no conditions yet, so it matches nothing.")
-                    .color(Color32::from_rgb(230, 160, 40)),
-            );
-        }
-        if duplicate {
-            let mut copy = rule.clone();
-            copy.name = format!("{} copy", copy.name);
-            rules.insert(i + 1, copy);
-            self.selection = if allow {
-                Selection::Allow(i + 1)
-            } else {
-                Selection::Deny(i + 1)
-            };
-            changed = true;
-        }
-        if delete {
-            rules.remove(i);
-            self.selection = match (allow, i.checked_sub(1).or((!rules.is_empty()).then_some(0))) {
-                (true, Some(j)) => Selection::Allow(j),
-                (false, Some(j)) => Selection::Deny(j),
-                _ => Selection::Settings,
-            };
-            changed = true;
-        }
-        if changed {
-            self.edited();
-        }
-    }
-
-    fn settings_editor(&mut self, ui: &mut egui::Ui) {
-        let s = &mut self.policy.settings;
-        let mut changed = false;
-        ui.add_space(6.0);
-        ui.heading("Settings");
-        ui.add_space(8.0);
-        changed |= lines_edit(
-            ui,
-            "Excluded mailboxes",
-            "Never visible. Mailbox name (e.g. Spam) or full path (e.g. [Gmail]/Spam)",
-            &mut s.excluded_mailboxes,
-        );
-        ui.label(RichText::new("Only mail received on or after").strong());
-        changed |= ui
-            .add(
-                egui::TextEdit::singleline(&mut s.since)
-                    .hint_text("YYYY-MM-DD (empty = no limit)")
-                    .desired_width(200.0),
-            )
-            .changed();
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Max body length").strong());
-            changed |= ui
-                .add(
-                    egui::DragValue::new(&mut s.max_body_chars)
-                        .range(500..=500_000)
-                        .speed(100)
-                        .suffix(" chars"),
-                )
-                .changed();
-        });
-        ui.add_space(6.0);
-        changed |= ui
-            .checkbox(&mut s.strip_quoted, "Remove quoted replies")
-            .on_hover_text("Quoted history often contains mail from people outside your filter.")
-            .changed();
-        changed |= ui
-            .checkbox(
-                &mut s.show_attachment_names,
-                "List attachments (name, type, size)",
-            )
-            .changed();
-        ui.add_space(10.0);
-        ui.label(RichText::new("Attachment contents").strong());
-        changed |= ui
-            .checkbox(
-                &mut s.attachment_content,
-                "Allow Claude to open attachments of visible emails",
-            )
-            .on_hover_text("Images are shown to Claude directly; PDFs and other files are handed over as files.")
-            .changed();
-        ui.add_enabled_ui(s.attachment_content, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Up to");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut s.max_attachment_mb)
-                            .range(1..=100)
-                            .suffix(" MB"),
-                    )
-                    .changed();
-                ui.label("per file");
-            });
-            ui.add_space(4.0);
-            changed |= lines_edit(
-                ui,
-                "Allowed file types",
-                "One MIME type per line: image/*, application/pdf, text/plain, or * for any",
-                &mut s.attachment_types,
-            );
-        });
-        if changed {
-            self.edited();
-        }
-    }
-
-    fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (running, report, error) = {
-            let s = self.shared.lock().unwrap();
-            (s.running, s.report.clone(), s.error.clone())
-        };
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.strong("Preview: what Claude can see");
-            ui.checkbox(&mut self.auto_preview, "Auto");
-            if ui.add_enabled(!running, egui::Button::new("Run")).clicked() {
-                self.shared.lock().unwrap().policy = None;
-                self.start_preview(ctx);
-            }
-            if running && ui.button("Stop").clicked() {
-                self.cancel.store(true, Ordering::Relaxed);
-                self.auto_preview = false;
-            }
-            if self.dirty() {
-                ui.label(RichText::new("(previewing unsaved changes)").weak());
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter_text)
-                        .hint_text("Filter list…")
-                        .desired_width(180.0),
-                );
-            });
-        });
-        if let Some(e) = error {
-            ui.label(RichText::new(format!(
-                "{e}\nGrant Full Disk Access to this app (or the terminal running it) in System Settings › Privacy & Security."
-            )).color(Color32::from_rgb(220, 70, 70)));
-            return;
-        }
-        let Some(r) = report else {
-            ui.label(RichText::new("Reading your mail index…").weak());
-            return;
-        };
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("{} visible", r.visible))
-                    .strong()
-                    .color(Color32::from_rgb(90, 170, 90)),
-            );
-            ui.label(format!(
-                "· {} blocked by deny rules · {} messages total",
-                r.denied, r.total
-            ));
-            if r.body_reads > 0 {
-                ui.label(RichText::new(format!("· {} bodies read", r.body_reads)).weak());
-            }
-            if running && r.total > 0 {
-                ui.add(
-                    egui::ProgressBar::new(r.scanned as f32 / r.total as f32)
-                        .desired_width(160.0)
-                        .show_percentage(),
-                );
-            }
-        });
-        ui.separator();
-
-        let q = self.filter_text.to_lowercase();
-        let rows: Vec<_> = r
-            .rows
-            .iter()
-            .filter(|row| {
-                q.is_empty()
-                    || row.from.to_lowercase().contains(&q)
-                    || row.subject.to_lowercase().contains(&q)
-            })
-            .collect();
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-        let policy = &self.policy;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, rows.len(), |ui, range| {
-                for row in &rows[range] {
-                    ui.horizontal(|ui| {
-                        let (label, color) = match row.verdict {
-                            Verdict::Allowed(i) => (
-                                policy
-                                    .allow
-                                    .get(i)
-                                    .map_or("allowed".into(), |r| r.name.clone()),
-                                Color32::from_rgb(90, 170, 90),
-                            ),
-                            Verdict::Denied(i) => (
-                                format!(
-                                    "✖ {}",
-                                    policy.deny.get(i).map_or("denied", |r| r.name.as_str())
-                                ),
-                                Color32::from_rgb(220, 70, 70),
-                            ),
-                            _ => (String::new(), Color32::GRAY),
-                        };
-                        fixed(ui, 130.0, RichText::new(&row.date).monospace().small());
-                        fixed(ui, 130.0, RichText::new(label).color(color).small());
-                        fixed(ui, 240.0, RichText::new(&row.from));
-                        ui.add(egui::Label::new(&row.subject).truncate());
-                    });
-                }
-            });
-        if r.rows.len() < r.visible + r.denied {
-            ui.label(
-                RichText::new(format!("Showing the newest {} matches.", r.rows.len()))
-                    .small()
-                    .weak(),
-            );
-        }
-    }
-}
-
-fn fixed(ui: &mut egui::Ui, width: f32, text: RichText) {
-    ui.add_sized(
-        [width, ui.available_height()],
-        egui::Label::new(text).truncate(),
-    );
-}
-
-/// Edit a list of strings as one value per line. Empty lines are kept while
-/// editing and dropped on save.
-fn lines_edit(ui: &mut egui::Ui, label: &str, hint: &str, values: &mut Vec<String>) -> bool {
-    ui.label(RichText::new(label).strong());
-    let mut text = values.join("\n");
-    let changed = ui
-        .add(
-            egui::TextEdit::multiline(&mut text)
-                .hint_text(hint)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .font(egui::TextStyle::Monospace),
-        )
-        .changed();
-    if changed {
-        *values = if text.is_empty() {
-            vec![]
-        } else {
-            text.split('\n').map(String::from).collect()
-        };
-    }
-    ui.add_space(8.0);
-    changed
 }

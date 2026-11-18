@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::matcher::{LazyBody, Matcher, address_matches, contains_ci};
-use crate::policy::Policy;
+use crate::policy::{Policy, Settings};
 use crate::store::{Envelope, Store};
 
 /// Upper bound on message files parsed during one search (text-index hits
@@ -293,45 +293,7 @@ impl Gateway {
     }
 
     fn view(&mut self, env: &Envelope) -> Result<MessageView> {
-        let s = &self.policy.settings;
-        let (max, strip, show_att) = (s.max_body_chars, s.strip_quoted, s.show_attachment_names);
-        let content = self.store.content(&env.copy_ids).unwrap_or_default();
-        let mut body = content.text;
-        if strip {
-            body = strip_quoted(&body);
-        }
-        let truncated = body.chars().count() > max;
-        if truncated {
-            body = body.chars().take(max).collect();
-        }
-        let addrs = |v: Vec<(String, String)>| {
-            v.into_iter()
-                .map(|(name, address)| Address { name, address })
-                .collect()
-        };
-        Ok(MessageView {
-            summary: summary(env),
-            to_full: addrs(content.to),
-            cc: addrs(content.cc),
-            body,
-            body_truncated: truncated,
-            attachments: if show_att {
-                content
-                    .attachments
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, a)| AttachmentInfo {
-                        index,
-                        available: a.available(),
-                        name: a.name,
-                        mime_type: a.mime,
-                        size_bytes: a.size,
-                    })
-                    .collect()
-            } else {
-                vec![]
-            },
-        })
+        Ok(render_view(&mut self.store, &self.policy.settings, env))
     }
 
     /// Contents of attachment `index` of a visible message, if the policy
@@ -396,6 +358,50 @@ impl Gateway {
             }
         }
         visible.iter().map(|e| self.view(e)).collect()
+    }
+}
+
+/// A message as the assistant receives it, under `settings` (quote
+/// stripping, truncation, attachment listing). Does not check visibility.
+pub(crate) fn render_view(store: &mut Store, settings: &Settings, env: &Envelope) -> MessageView {
+    let s = settings;
+    let (max, strip, show_att) = (s.max_body_chars, s.strip_quoted, s.show_attachment_names);
+    let content = store.content(&env.copy_ids).unwrap_or_default();
+    let mut body = content.text;
+    if strip {
+        body = strip_quoted(&body);
+    }
+    let truncated = body.chars().count() > max;
+    if truncated {
+        body = body.chars().take(max).collect();
+    }
+    let addrs = |v: Vec<(String, String)>| {
+        v.into_iter()
+            .map(|(name, address)| Address { name, address })
+            .collect()
+    };
+    MessageView {
+        summary: summary(env),
+        to_full: addrs(content.to),
+        cc: addrs(content.cc),
+        body,
+        body_truncated: truncated,
+        attachments: if show_att {
+            content
+                .attachments
+                .into_iter()
+                .enumerate()
+                .map(|(index, a)| AttachmentInfo {
+                    index,
+                    available: a.available(),
+                    name: a.name,
+                    mime_type: a.mime,
+                    size_bytes: a.size,
+                })
+                .collect()
+        } else {
+            vec![]
+        },
     }
 }
 

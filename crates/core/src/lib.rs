@@ -12,9 +12,9 @@ pub mod preview;
 mod store;
 
 pub use gateway::{Gateway, SearchQuery};
-pub use matcher::Verdict;
+pub use matcher::{CondState, Explanation, RuleExplanation, Verdict};
 pub use policy::{Policy, Rule, Settings};
-pub use preview::{Preview, PreviewRow};
+pub use preview::{Preview, PreviewReport, PreviewRow};
 pub use store::Envelope;
 
 /// Keep the text index filled in the background: index all mail once, then
