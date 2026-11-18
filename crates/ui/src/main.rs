@@ -6,16 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-mod devshot;
 mod preview_panel;
 mod rules;
 mod settings;
+#[cfg(test)]
+mod shots;
 mod style;
 
 use eframe::egui::{self, RichText};
 use mailfilter_core::{Policy, Preview, PreviewReport};
 
-use preview_panel::{Detail, ListCache, PreviewTab};
+use preview_panel::{ClaudeView, Detail, ListCache, PreviewTab};
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -63,7 +64,8 @@ struct App {
     policy: Policy,
     saved: Policy,
     selection: Selection,
-    status: Option<(String, bool)>, // (message, is_error)
+    /// Toast: (message, is_error, shown at).
+    status: Option<(String, bool, Instant)>,
 
     preview: Arc<Mutex<Option<Preview>>>,
     shared: Arc<Mutex<PreviewShared>>,
@@ -76,8 +78,10 @@ struct App {
     rule_filter: bool,
     selected_row: Option<i64>,
     detail: Option<Detail>,
+    claude_view: Option<ClaudeView>,
     list_cache: Option<ListCache>,
-    devshot: Option<devshot::DevShot>,
+    /// Pending text in each rule field's "add" input.
+    chip_inputs: std::collections::HashMap<String, String>,
 
     /// Modification time of the policy file when we last loaded or saved it.
     file_mtime: Option<SystemTime>,
@@ -98,7 +102,10 @@ impl App {
     fn new(path: PathBuf) -> Self {
         let (policy, status) = match Policy::load(&path) {
             Ok(p) => (p, None),
-            Err(e) => (Policy::default(), Some((format!("{e:#}"), true))),
+            Err(e) => (
+                Policy::default(),
+                Some((format!("{e:#}"), true, Instant::now())),
+            ),
         };
         let mut saved = policy.clone();
         saved.normalize();
@@ -118,8 +125,9 @@ impl App {
             rule_filter: true,
             selected_row: None,
             detail: None,
+            claude_view: None,
             list_cache: None,
-            devshot: devshot::DevShot::from_env(),
+            chip_inputs: Default::default(),
             file_mtime: None,
             last_disk_check: Instant::now(),
             disk_conflict: false,
@@ -131,39 +139,6 @@ impl App {
         app.file_mtime = mtime(&app.path);
         if !app.policy.allow.is_empty() {
             app.selection = Selection::Allow(0);
-        }
-        match std::env::var("MAILFILTER_UI_SHOT_VIEW").as_deref() {
-            Ok("settings") => app.selection = Selection::Settings,
-            Ok(v) if v.starts_with("deny:") => {
-                app.selection = Selection::Deny(v[5..].parse().unwrap_or(0))
-            }
-            Ok(v) if v.starts_with("allow:") => {
-                app.selection = Selection::Allow(v[6..].parse().unwrap_or(0))
-            }
-            _ => {}
-        }
-        // Dev hooks for screenshots (see devshot.rs).
-        if let Ok(id) = std::env::var("MAILFILTER_UI_SHOT_ROW") {
-            app.selected_row = id.parse().ok();
-        }
-        match std::env::var("MAILFILTER_UI_SHOT_TAB").as_deref() {
-            Ok("hidden") => app.preview_tab = PreviewTab::Hidden,
-            Ok("all") => app.preview_tab = PreviewTab::All,
-            Ok("blocked") => app.preview_tab = PreviewTab::Blocked,
-            _ => {}
-        }
-        if let Ok(i) = std::env::var("MAILFILTER_UI_SHOT_DISABLE") {
-            if let Some(r) = i
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| app.policy.allow.get_mut(i))
-            {
-                r.enabled = false;
-            }
-            app.preview_tab = PreviewTab::Changes;
-        }
-        if std::env::var("MAILFILTER_UI_SHOT_NORULEFILTER").is_ok() {
-            app.rule_filter = false;
         }
         app
     }
@@ -185,18 +160,15 @@ impl App {
                 self.saved = p;
                 self.file_mtime = mtime(&self.path);
                 self.disk_conflict = false;
-                self.status = Some((
-                    "Saved. The MCP server picks up changes immediately.".into(),
-                    false,
-                ));
+                self.notify("Saved. The MCP server picks up changes immediately.", false);
             }
-            Err(e) => self.status = Some((format!("Not saved: {e:#}"), true)),
+            Err(e) => self.notify(format!("Not saved: {e:#}"), true),
         }
     }
 
     fn revert(&mut self) {
         if self.load_from_disk() {
-            self.status = Some(("Reverted to the saved file.".into(), false));
+            self.notify("Reverted to the saved file.", false);
         }
     }
 
@@ -222,7 +194,7 @@ impl App {
                 true
             }
             Err(e) => {
-                self.status = Some((format!("{e:#}"), true));
+                self.notify(format!("{e:#}"), true);
                 false
             }
         }
@@ -241,10 +213,10 @@ impl App {
         if self.dirty() {
             self.disk_conflict = true;
         } else if self.load_from_disk() {
-            self.status = Some((
-                "Reloaded: the policy file was changed outside the editor.".into(),
+            self.notify(
+                "Reloaded: the policy file was changed outside the editor.",
                 false,
-            ));
+            );
         }
     }
 
@@ -312,6 +284,10 @@ impl App {
             Some(_) => self.confirm_close = false,
             None => {}
         }
+    }
+
+    pub(crate) fn notify(&mut self, msg: impl Into<String>, error: bool) {
+        self.status = Some((msg.into(), error, Instant::now()));
     }
 
     fn edited(&mut self) {
@@ -414,9 +390,6 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if let Some(d) = &mut self.devshot {
-            d.tick(&ctx);
-        }
         if ctx.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
                 egui::Modifiers::COMMAND,
@@ -441,6 +414,7 @@ impl eframe::App for App {
         }
         self.check_disk();
         self.handle_close(&ctx);
+        self.shortcuts(&ctx);
         let title = format!(
             "{}{} — Mail Filter",
             if self.dirty() { "● " } else { "" },
@@ -485,17 +459,104 @@ impl eframe::App for App {
             .show(ui, |ui| self.preview_panel(ui, &ctx));
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.selection {
-                Selection::Settings => self.settings_editor(ui),
+                Selection::Settings => {
+                    if self.policy.allow.is_empty() {
+                        self.get_started(ui);
+                    }
+                    self.settings_editor(ui)
+                }
                 Selection::Allow(i) => self.rule_editor(ui, true, i),
                 Selection::Deny(i) => self.rule_editor(ui, false, i),
             });
         });
+        self.claude_window(&ctx);
+        self.toast(&ctx);
         let now = ctx.input(|i| i.time);
         self.undoer.feed_state(now, &self.policy);
     }
 }
 
 impl App {
+    /// Transient message in the top-right corner; info fades after a few
+    /// seconds, errors stay until dismissed.
+    fn toast(&mut self, ctx: &egui::Context) {
+        let Some((msg, err, at)) = &self.status else {
+            return;
+        };
+        let age = at.elapsed().as_secs_f32();
+        let life = 4.0;
+        if !*err && age > life {
+            self.status = None;
+            return;
+        }
+        let alpha = if *err {
+            1.0
+        } else {
+            (life - age).clamp(0.0, 1.0)
+        };
+        let (color, msg, err) = (
+            if *err { style::RED } else { style::GREEN },
+            msg.clone(),
+            *err,
+        );
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("toast"))
+            .anchor(egui::Align2::RIGHT_TOP, [-16.0, 52.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                egui::Frame::popup(ui.style())
+                    .stroke(egui::Stroke::new(1.0, color))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&msg).color(color)).wrap());
+                            if err && ui.small_button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if dismiss {
+            self.status = None;
+        }
+        if !err {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Shortcuts that act on the selection when no text field has focus.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let new_rule = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::N);
+        if ctx.input_mut(|i| i.consume_shortcut(&new_rule)) {
+            self.policy.allow.push(mailfilter_core::Rule {
+                name: format!("Allow rule {}", self.policy.allow.len() + 1),
+                ..Default::default()
+            });
+            self.selection = Selection::Allow(self.policy.allow.len() - 1);
+            self.edited();
+        }
+        let delete = ctx.memory(|m| m.focused().is_none())
+            && ctx
+                .input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
+        if delete {
+            let removed = match self.selection {
+                Selection::Allow(i) if i < self.policy.allow.len() => {
+                    Some(self.policy.allow.remove(i))
+                }
+                Selection::Deny(i) if i < self.policy.deny.len() => {
+                    Some(self.policy.deny.remove(i))
+                }
+                _ => None,
+            };
+            if let Some(r) = removed {
+                self.selection = Selection::Settings;
+                self.notify(format!("Deleted rule “{}”. Undo with ⌘Z.", r.name), false);
+                self.edited();
+            }
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -537,11 +598,28 @@ impl App {
                 ui.label(RichText::new("● unsaved changes").color(style::AMBER));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(self.path.display().to_string())
-                        .small()
-                        .weak(),
-                );
+                if ui
+                    .small_button("Reveal")
+                    .on_hover_text("Show the policy file in Finder")
+                    .clicked()
+                {
+                    let target = if self.path.exists() {
+                        self.path.clone()
+                    } else {
+                        self.path.parent().map(PathBuf::from).unwrap_or_default()
+                    };
+                    let _ = std::process::Command::new("open")
+                        .arg("-R")
+                        .arg(target)
+                        .spawn();
+                }
+                let name = self
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ui.label(RichText::new(name).weak())
+                    .on_hover_text(self.path.display().to_string());
             });
         });
         if self.disk_conflict {
@@ -557,11 +635,13 @@ impl App {
                 }
             });
         }
-        if let Some((msg, err)) = &self.status {
-            let color = if *err { style::RED } else { style::GREEN };
-            ui.label(RichText::new(msg).color(color));
-        }
-        for w in self.normalized().warnings() {
+        // With no allow rules at all, the get-started card says it better.
+        let warnings = if self.policy.allow.is_empty() {
+            vec![]
+        } else {
+            self.normalized().warnings()
+        };
+        for w in warnings {
             ui.label(RichText::new(format!("⚠ {w}")).color(style::AMBER));
         }
         ui.add_space(4.0);

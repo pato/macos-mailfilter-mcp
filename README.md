@@ -98,9 +98,40 @@ next tool call without a restart.
 target/release/mailfilter-ui [policy.toml]
 ```
 
-The left panel lists rules, the middle panel edits the selected one, and the
-bottom panel runs the current (unsaved) policy against your mailbox and lists
-the messages it would expose, along with which rule matched. Cmd-S saves.
+- **Rules** (left): allow and deny rules with how many emails each matches.
+  Selecting a rule shows its matches in the preview.
+- **Rule editor** (middle): a plain-English summary of the rule, and each
+  field as chips that say what they match (`acme.com` = domain and
+  subdomains). Likely mistakes, such as `@acme.com` or a value with a space,
+  are flagged.
+- **Settings**: a checklist of your actual mailboxes to hide, a date limit, and
+  attachment types.
+- **Preview** (bottom): runs the current, unsaved policy against your mailbox.
+  - Tabs: Visible, Blocked by deny rules, Hidden, All, and Changes, which
+    lists what your unsaved edits would add or remove.
+  - Click an email to see why it is shown or hidden: every rule and condition,
+    plus one-click "allow this sender / domain".
+  - Double-click, or use "See as Claude", to see exactly what `get_email`
+    would return.
+
+Shortcuts:
+
+| Keys | Action |
+|---|---|
+| ⌘S | Save |
+| ⌘Z / ⇧⌘Z | Undo / redo (outside text fields) |
+| ⌘N | New allow rule |
+| Delete | Delete the selected rule |
+
+The editor asks before closing with unsaved changes. If the policy file
+changes on disk, it reloads, or warns you if you have unsaved edits.
+
+UI screenshots render headlessly (no window needed):
+
+```sh
+MAILFILTER_UI_SHOTS=/tmp/shots MAILFILTER_UI_SHOTS_POLICY=policy.toml \
+  cargo test -p mailfilter-ui --release shots -- --ignored
+```
 
 ## Tools
 

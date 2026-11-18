@@ -33,6 +33,25 @@ pub struct Detail {
     explanation: Option<Explanation>,
 }
 
+/// The "See as Claude" window: the `get_email` result under the draft policy.
+pub struct ClaudeView {
+    id: i64,
+    policy: Option<Policy>,
+    view: Option<mailfilter_core::gateway::MessageView>,
+    visible: bool,
+}
+
+impl ClaudeView {
+    pub fn new(id: i64, visible: bool) -> Self {
+        Self {
+            id,
+            policy: None,
+            view: None,
+            visible,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 struct ListKey {
     report: usize,
@@ -59,6 +78,18 @@ fn ptr<T>(a: &Arc<T>) -> usize {
 }
 
 impl App {
+    /// Whether the detail pane and "as Claude" window (if open) have loaded.
+    #[cfg(test)]
+    pub(crate) fn detail_ready(&self) -> bool {
+        let detail = self.selected_row.is_none()
+            || self
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.explanation.is_some());
+        let view = self.claude_view.as_ref().is_none_or(|c| c.view.is_some());
+        detail && view
+    }
+
     /// Selected preview row's explanation, computed when the preview engine
     /// is free (it is busy during a run).
     pub(crate) fn update_detail(&mut self) {
@@ -276,6 +307,7 @@ impl App {
         }
         let policy = &self.policy;
         let mut clicked = None;
+        let mut open_view = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, ROW_H, rows.len(), |ui, range| {
@@ -283,7 +315,10 @@ impl App {
                 for n in range {
                     let row = &report.rows[rows[n]];
                     let selected = self.selected_row == Some(row.id);
-                    if draw_row(ui, row, n % 2 == 1, selected, policy, &widths).clicked() {
+                    let resp = draw_row(ui, row, n % 2 == 1, selected, policy, &widths);
+                    if resp.double_clicked() {
+                        open_view = Some((row.id, row.visible()));
+                    } else if resp.clicked() {
                         clicked = Some(row.id);
                     }
                 }
@@ -294,6 +329,10 @@ impl App {
             } else {
                 Some(id)
             };
+        }
+        if let Some((id, visible)) = open_view {
+            self.selected_row = Some(id);
+            self.claude_view = Some(ClaudeView::new(id, visible));
         }
     }
 
@@ -353,6 +392,14 @@ impl App {
                     ui.add_space(6.0);
                     rule_breakdown(ui, "Deny rules", &ex.deny, true);
                 }
+                ui.add_space(10.0);
+                if ui
+                    .button("👁 See as Claude")
+                    .on_hover_text("What get_email returns for this email (or double-click a row)")
+                    .clicked()
+                {
+                    self.claude_view = Some(ClaudeView::new(row.id, row.visible()));
+                }
                 ui.add_space(12.0);
                 self.quick_actions(ui, &row);
             });
@@ -408,6 +455,113 @@ impl App {
         };
         self.rule_filter = false;
         self.edited();
+    }
+}
+
+impl App {
+    /// The floating "See as Claude" window.
+    pub(crate) fn claude_window(&mut self, ctx: &egui::Context) {
+        let Some(cv) = &mut self.claude_view else {
+            return;
+        };
+        let draft = {
+            let mut p = self.policy.clone();
+            p.normalize();
+            p
+        };
+        if cv.policy.as_ref() != Some(&draft)
+            && let Ok(mut g) = self.preview.try_lock()
+            && let Some(pv) = g.as_mut()
+        {
+            cv.view = pv.as_claude_sees_it(&draft, cv.id);
+            cv.policy = Some(draft.clone());
+        }
+        let visible_now = self
+            .shared
+            .lock()
+            .unwrap()
+            .report
+            .as_ref()
+            .and_then(|r| r.rows.iter().find(|r| r.id == cv.id).map(|r| r.visible()))
+            .unwrap_or(cv.visible);
+        let mut open = true;
+        egui::Window::new("As Claude sees it")
+            .id(egui::Id::unique("claude_view"))
+            .open(&mut open)
+            .default_size([620.0, 560.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let Some(v) = &cv.view else {
+                    ui.label(RichText::new("Loading…").weak());
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                    return;
+                };
+                let (text, color) = if visible_now {
+                    ("Claude can open this email. This is exactly what get_email returns.", style::GREEN)
+                } else {
+                    (
+                        "Claude can't open this email under the current policy (“message not found”). \
+                         Shown for reference: what it would receive if a rule allowed it.",
+                        style::AMBER,
+                    )
+                };
+                ui.label(RichText::new(text).color(color));
+                ui.separator();
+                let s = &v.summary;
+                egui::Grid::new("claude_view_headers").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    let mut row = |k: &str, val: String| {
+                        ui.label(RichText::new(k).weak());
+                        ui.add(egui::Label::new(val).wrap());
+                        ui.end_row();
+                    };
+                    row("Subject", s.subject.clone());
+                    row("From", if s.from_name.is_empty() { s.from.clone() } else { format!("{} <{}>", s.from_name, s.from) });
+                    let addrs = |a: &[mailfilter_core::gateway::Address]| {
+                        a.iter().map(|a| a.address.clone()).collect::<Vec<_>>().join(", ")
+                    };
+                    row("To", addrs(&v.to_full));
+                    if !v.cc.is_empty() {
+                        row("Cc", addrs(&v.cc));
+                    }
+                    row("Date", s.date.clone());
+                    row("Mailbox", s.mailbox.clone());
+                    if !v.attachments.is_empty() {
+                        let list = v
+                            .attachments
+                            .iter()
+                            .map(|a| {
+                                format!(
+                                    "{} ({}{}){}",
+                                    a.name,
+                                    a.mime_type,
+                                    a.size_bytes.map(|b| format!(", {:.0} KB", b as f64 / 1024.0)).unwrap_or_default(),
+                                    if a.available { "" } else { " – not downloaded" }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        row("Attachments", list);
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let mut body = v.body.clone();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut body)
+                            .interactive(true)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace)
+                            .code_editor(),
+                    );
+                    if v.body_truncated {
+                        ui.label(RichText::new("Truncated by the “Max body length” setting.").small().weak());
+                    }
+                });
+            });
+        if !open {
+            self.claude_view = None;
+        }
     }
 }
 

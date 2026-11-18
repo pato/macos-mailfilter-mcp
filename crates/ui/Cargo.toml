@@ -9,3 +9,8 @@ rust-version.workspace = true
 mailfilter-core.workspace = true
 anyhow.workspace = true
 eframe = "0.37"
+egui_extras = { version = "0.37", default-features = false, features = ["datepicker"] }
+jiff = "0.2.35"
+
+[dev-dependencies]
+egui_kittest = { version = "0.37", features = ["eframe", "wgpu"] }
