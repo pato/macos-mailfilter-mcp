@@ -53,6 +53,8 @@ impl TextIndex {
             )?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        // Lets `stamps()` read (id, stamp) without touching the text pages.
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS texts_stamp ON texts(stamp);")?;
         Ok(Self {
             conn,
             pending: 0,
@@ -117,7 +119,7 @@ impl TextIndex {
         .unwrap_or_default()
     }
 
-    /// Stamps of every indexed message.
+    /// Stamps of every indexed message (served by the `texts_stamp` index).
     pub fn stamps(&mut self) -> HashMap<i64, i64> {
         self.flush();
         let Ok(mut stmt) = self.conn.prepare("SELECT id, stamp FROM texts") else {

@@ -350,41 +350,9 @@ impl Store {
         self.pass_stamps = None;
     }
 
-    /// Index every message whose text isn't indexed yet (or changed).
-    /// Returns how many files were parsed. Stops early when `stop()` is true.
-    pub fn warm_index(&mut self, stop: &dyn Fn() -> bool) -> usize {
-        let Some(index) = &mut self.index else {
-            return 0;
-        };
-        let known = index.stamps();
-        let start = self.file_reads;
-        let envelopes = self.envelopes.clone();
-        for (n, env) in envelopes.iter().enumerate() {
-            if n % 256 == 0 && stop() {
-                break;
-            }
-            let Some((id, path, meta)) = env
-                .copy_ids
-                .iter()
-                .find_map(|&id| self.emlx_file(id).map(|(p, m)| (id, p, m)))
-            else {
-                continue;
-            };
-            let stamp = index::stamp(&path, &meta);
-            if known.get(&id) != Some(&stamp) {
-                self.parse_and_index(id, stamp, &path);
-            }
-        }
-        self.flush_index();
-        self.file_reads - start
-    }
-
     fn parse_and_index(&mut self, id: i64, stamp: i64, path: &Path) -> Option<String> {
         self.file_reads += 1;
-        let text = std::fs::read(path)
-            .ok()
-            .and_then(|raw| parse_emlx(&raw))
-            .map(|c| c.searchable.to_lowercase());
+        let text = searchable_text(path);
         if let Some(i) = &mut self.index {
             i.put(id, stamp, text.as_deref());
         }
@@ -646,6 +614,15 @@ fn scan_emlx(root: &Path) -> HashMap<i64, PathBuf> {
             Some((stem.parse::<i64>().ok()?, e.into_path()))
         })
         .collect()
+}
+
+/// What text rules match against for one message file, lowercased; `None` if
+/// the file can't be read or parsed. This is exactly what the text index stores.
+pub(crate) fn searchable_text(path: &Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| parse_emlx(&raw))
+        .map(|c| c.searchable.to_lowercase())
 }
 
 /// `.emlx` = "<byte count>\n" + RFC 822 message + XML plist.

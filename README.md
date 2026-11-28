@@ -173,7 +173,16 @@ Text searches and `body_contains` rules need each message's text. Parsing
 every message file is slow (about a minute for 120k messages), so the text
 is cached in `~/Library/Application Support/mailfilter/text-index.sqlite`
 (override with `MAILFILTER_INDEX`). The MCP server fills it in the background
-at startup and every 10 minutes, and anything that reads a file adds it.
+at startup and checks for new mail every 10 minutes, and anything that reads a
+file adds it.
+
+- The background check costs two `stat` calls when Mail's `Envelope Index`
+  hasn't changed. When it has, only `Messages` folders whose modification
+  time changed are listed again, plus a full check of every file at most
+  every 6 hours to catch files rewritten in place.
+- Only one MCP server process does background indexing at a time (a lock
+  file, `text-index.lock`, next to the index). Other copies, such as one per
+  Claude Code session, share the index it fills.
 
 - Entries are keyed by the message file's name, size and modification time,
   so a changed file is parsed again. Matching through the index gives the same
