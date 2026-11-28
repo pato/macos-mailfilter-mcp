@@ -9,6 +9,8 @@ Index` SQLite database and the `.emlx` files). It does not use AppleScript,
 does not need Mail to be running, and cannot send, move, delete or modify
 anything.
 
+![The policy editor: a rule, its plain-English summary, and the preview explaining why an email is hidden from Claude](docs/screenshots/editor.png)
+
 ## Building
 
 ```sh
@@ -114,6 +116,8 @@ target/release/mailfilter-ui [policy.toml]
   - Double-click, or use "See as Claude", to see exactly what `get_email`
     would return.
 
+![“As Claude sees it”: the get_email result for one email, with quoted history removed](docs/screenshots/as-claude.png)
+
 Shortcuts:
 
 | Keys | Action |
@@ -126,12 +130,17 @@ Shortcuts:
 The editor asks before closing with unsaved changes. If the policy file
 changes on disk, it reloads, or warns you if you have unsaved edits.
 
-UI screenshots render headlessly (no window needed):
+The screenshots use a built-in demo mailbox (no real mail) and render
+headlessly, so no window or display is needed. To regenerate them:
 
 ```sh
-MAILFILTER_UI_SHOTS=/tmp/shots MAILFILTER_UI_SHOTS_POLICY=policy.toml \
+MAILFILTER_UI_SHOTS=$PWD/docs/screenshots \
   cargo test -p mailfilter-ui --release shots -- --ignored
 ```
+
+This also writes `settings.png`, `blocked.png`, `typos.png` and `empty.png`,
+which are useful for reviewing UI changes; only the two README images are
+committed.
 
 ## Tools
 

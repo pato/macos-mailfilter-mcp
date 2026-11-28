@@ -1,1 +1,6 @@
 /target
+
+# Review-only screenshots (see crates/ui/src/shots.rs)
+/docs/screenshots/*.png
+!/docs/screenshots/editor.png
+!/docs/screenshots/as-claude.png

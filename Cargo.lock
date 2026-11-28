@@ -2037,8 +2037,11 @@ dependencies = [
  "eframe",
  "egui_extras",
  "egui_kittest",
+ "egui_system_font_provider",
  "jiff",
  "mailfilter-core",
+ "rusqlite",
+ "tempfile",
 ]
 
 [[package]]
